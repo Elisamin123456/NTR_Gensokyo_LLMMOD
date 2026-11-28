@@ -1,0 +1,177 @@
+extends SceneTree
+## Drive the actual CommandBar signal in an isolated, headless game.
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+func _run() -> void:
+	change_scene_to_file("res://scenes/main.tscn")
+	await process_frame
+	await process_frame
+	var main := current_scene
+	var gs := root.get_node("GameState")
+	var bridge_root := OS.get_environment("LLM_MOD_BRIDGE_DIR")
+	var title_start := true
+	for argument in OS.get_cmdline_user_args():
+		if argument.begins_with("--autoplay="):
+			bridge_root = argument.trim_prefix("--autoplay=")
+			title_start = false
+			break
+	var bridge := bridge_root.path_join("events")
+	if title_start:
+		if gs.call("args_stop_sound"):
+			push_error("The play launch profile disabled native audio")
+			quit(1)
+			return
+		if not await _start_from_title(main):
+			push_error("Could not start a native new game from the title screen")
+			quit(1)
+			return
+		print("LLM_NATIVE_TITLE_START_CONFIRMED")
+	var command_bar: Control = main.get("command_bar")
+	var composer: HBoxContainer = command_bar.get_parent().get_node("LLMDialogueComposer")
+	var input: TextEdit = composer.get_node("LLMLogInput")
+	var send: Button = composer.get_node("LLMSend")
+	while not input.is_visible_in_tree():
+		await process_frame
+	var target := ""
+	for room in ["engawa", "kitchen", "living"]:
+		gs.call("move_to", room)
+		var state = gs.get("state")
+		for id in state.heroines:
+			if state.call("room_of", id) == state.pc.room:
+				target = id
+				break
+		if not target.is_empty():
+			break
+	if target.is_empty():
+		push_error("No target for isolated talk verification")
+		quit(1)
+		return
+	await process_frame
+	main.call("_select_target", target)
+	var command: Dictionary = load("res://scripts/commands.gd").call("by_id", gs.get("state"), "talk")
+	await process_frame
+	var ap: int = gs.get("state").ap
+	var one_line_height := input.size.y
+	command_bar.emit_signal("command_pressed", command)
+	if gs.get("state").ap != ap or not input.editable or send.disabled:
+		push_error("Selecting a command should arm input without spending AP")
+		quit(1)
+		return
+	if not _type_in_log(input, "log hook test"):
+		quit(1)
+		return
+	_enter(true)
+	input.insert_text_at_caret("second line")
+	await process_frame
+	await process_frame
+	if input.size.y <= one_line_height or input.text != "log hook test\nsecond line" or gs.get("state").ap != ap:
+		push_error("Multiline input did not grow without executing the original command")
+		quit(1)
+		return
+	_enter()
+	var observer := root.get_node("LLMDebugEventObserver")
+	var view = observer.get("_view")
+	if view.snapshot().pending != 1 or not "…" in view.snapshot().text:
+		push_error("Native log was not held synchronously")
+		quit(1)
+		return
+	print("LLM_NATIVE_HOLD_CONFIRMED")
+	for trigger in ["probe_blank", "probe_timeout", "probe_mix", "probe_next", "probe_silent", "probe_notice", "probe_dining"]:
+		while not FileAccess.file_exists(bridge.path_join(trigger)):
+			await process_frame
+		if trigger == "probe_mix":
+			var mix: Dictionary = load("res://scripts/commands.gd").call("by_id", gs.get("state"), "mix")
+			command_bar.emit_signal("command_pressed", mix)
+			input.text = "mix input"
+			send.pressed.emit()
+			continue
+		if trigger == "probe_next":
+			gs.call("next_slot")
+			continue
+		if trigger == "probe_silent":
+			observer.set("_submitted_input", "silent input")
+			# Fixture-only: exercise the display path for a settlement without message_added.
+			observer.call("_queue_record", {"kind":"state_changed", "id":"silent_fixture", "entity_id":""},
+				[], gs.get("state").call("to_dict"))
+			continue
+		if trigger == "probe_notice":
+			var name: String = gs.get("state").call("name_of", target)
+			gs.call("message", name + "「这是只记入原作角色记忆的对白。」")
+			continue
+		if trigger == "probe_dining":
+			gs.call("choose", "go")
+			await process_frame
+			var gathering = gs.get("state")
+			var participants: Array = gathering.call("present_in", "dining", "pc")
+			var diners := participants.filter(func(id): return gathering.heroines.has(id))
+			if gathering.pc.room != "dining" or diners.is_empty():
+				push_error("Could not join the native dining-room gathering")
+				quit(1)
+				return
+			main.call("_select_target", diners[0])
+			var talk: Dictionary = load("res://scripts/commands.gd").call("by_id", gathering, "g_talk")
+			command_bar.emit_signal("command_pressed", talk)
+			input.text = "dining input"
+			send.pressed.emit()
+			continue
+		command_bar.emit_signal("command_pressed", command)
+		input.text = "timeout test" if trigger == "probe_timeout" else ""
+		send.pressed.emit()
+
+func _start_from_title(main: Node) -> bool:
+	var title: Control = main.get_node("Title")
+	if not title.is_visible_in_tree():
+		return false
+	title.emit_signal("new_game_pressed")
+	await process_frame
+	var new_game: Control = main.get_node("NewGame")
+	if not new_game.is_visible_in_tree():
+		return false
+	var start: Button
+	for button in new_game.find_children("*", "Button", true, false):
+		if button.is_visible_in_tree() and button.text.strip_edges() == "この設定で開始":
+			start = button
+			break
+	if start == null or start.disabled:
+		return false
+	start.pressed.emit()
+	await process_frame
+	await process_frame
+	var intro: Control = main.get_node("Intro")
+	if intro.is_visible_in_tree():
+		intro.hide()
+		intro.emit_signal("finished")
+	await process_frame
+	await process_frame
+	return not title.is_visible_in_tree() and not new_game.is_visible_in_tree()
+
+func _enter(shift := false) -> void:
+	var key := InputEventKey.new()
+	key.keycode = KEY_ENTER
+	key.pressed = true
+	key.shift_pressed = shift
+	root.push_input(key)
+
+func _type_in_log(entry: TextEdit, text: String) -> bool:
+	var rect := entry.get_global_rect()
+	if not entry.is_visible_in_tree() or not root.get_visible_rect().encloses(rect) or not rect.has_area():
+		push_error("The log input is outside the playable viewport: %s" % rect)
+		return false
+	var parent := entry.get_parent_control()
+	while parent != null:
+		if parent.clip_contents and not parent.get_global_rect().encloses(rect):
+			push_error("The log input is clipped by %s" % parent.name)
+			return false
+		parent = parent.get_parent_control()
+	entry.grab_focus()
+	for character in text:
+		var key := InputEventKey.new()
+		key.pressed = true
+		key.unicode = character.unicode_at(0)
+		root.push_input(key)
+	if entry.text != text:
+		push_error("The focused log input did not receive the typed text.")
+		return false
+	return true

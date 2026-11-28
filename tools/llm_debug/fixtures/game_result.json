@@ -1,0 +1,18 @@
+{
+  "done": 0,
+  "stopped": "offline_fixture",
+  "log": ["原作文件桥格式的离线示例，没有启动游戏。"],
+  "state": {
+    "day": 1,
+    "slot": "early",
+    "ap": 10,
+    "pc": {"room": "lounge"},
+    "heroines": {
+      "reimu": {
+        "pc": {"relation": "stranger", "affection": 5, "mood": 50, "pleasure": 0},
+        "self": {"loneliness": 0, "lust": 10},
+        "knowledge": 0
+      }
+    }
+  }
+}

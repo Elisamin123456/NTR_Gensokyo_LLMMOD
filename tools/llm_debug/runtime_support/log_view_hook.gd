@@ -1,0 +1,355 @@
+extends RefCounted
+## Project held/replaced messages onto the existing LogOverlay label.
+
+const WAIT_MSEC := 5000
+const API_WAIT_MSEC := 90000
+
+var enabled := false
+var _call_api := false
+var entry: TextEdit
+var send_button: Button
+var input_row: HBoxContainer
+var regenerate_button: Button
+var _submit: Callable
+var _regenerate: Callable
+var _gs: Node
+var _directory: String
+var _overlay: Control
+var _label: RichTextLabel
+var _command_bar: Control
+var _name_style: Script
+var _terms: Script
+var _wrap: Script
+var _refused_color: Color
+var _collapsed_lines: int
+var _source: Array
+var _state: Object
+var _rows: Array = []
+var _front: Array = []
+var _waiting: Dictionary = {}
+var _last_reply := {}
+var _closed_day := 0
+var _last_text := ""
+var _painted := false
+var _dirty := true
+var _expanded := false
+
+func _init(gs: Node, directory: String) -> void:
+	_gs = gs
+	_directory = directory
+	_sync_source()
+
+func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate: Callable) -> void:
+	_overlay = overlay
+	_command_bar = command_bar
+	_label = overlay.get("_text")
+	_name_style = load("res://scripts/ui/name_style.gd")
+	_terms = load("res://scripts/ui/term_links.gd")
+	_wrap = load("res://scripts/ui/ja_wrap.gd")
+	_refused_color = load("res://scripts/ui/ui_theme.gd").get_script_constant_map()["REFUSED"]
+	_collapsed_lines = overlay.get_script().get_script_constant_map()["COLLAPSED_LINES"]
+	_submit = submit
+	_regenerate = regenerate
+	regenerate_button = Button.new()
+	regenerate_button.name = "LLMRegenerate"
+	regenerate_button.text = "重新生成"
+	regenerate_button.tooltip_text = "重新生成最近一次回复"
+	regenerate_button.size_flags_horizontal = Control.SIZE_SHRINK_END
+	regenerate_button.disabled = true
+	regenerate_button.hide()
+	regenerate_button.pressed.connect(_retry_reply)
+	var log_column := _label.get_parent()
+	log_column.add_child(regenerate_button)
+	log_column.move_child(regenerate_button, _label.get_index() + 1)
+	input_row = HBoxContainer.new()
+	input_row.name = "LLMDialogueComposer"
+	entry = TextEdit.new()
+	entry.name = "LLMLogInput"
+	entry.placeholder_text = "先点击指令，再输入对话"
+	entry.editable = false
+	entry.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	entry.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	entry.add_theme_font_size_override("font_size", 15)
+	entry.gui_input.connect(_input_key)
+	entry.text_changed.connect(_fit_input.call_deferred)
+	entry.resized.connect(_fit_input.call_deferred)
+	input_row.add_child(entry)
+	send_button = Button.new()
+	send_button.name = "LLMSend"
+	send_button.text = "exe"
+	send_button.disabled = true
+	send_button.size_flags_vertical = Control.SIZE_SHRINK_END
+	send_button.pressed.connect(_send)
+	input_row.add_child(send_button)
+	input_row.hide()
+	var parent := command_bar.get_parent()
+	parent.add_child(input_row)
+	parent.move_child(input_row, command_bar.get_index() + 1)
+	_fit_input.call_deferred()
+	_painted = false
+	_dirty = true
+
+func arm() -> void:
+	entry.editable = true
+	send_button.disabled = false
+	entry.placeholder_text = "输入对话，按回车或点击 exe 发送"
+	entry.grab_focus()
+
+func disarm() -> void:
+	if not is_instance_valid(entry):
+		return
+	entry.clear()
+	entry.editable = false
+	entry.placeholder_text = "先点击指令，再输入对话"
+	send_button.disabled = true
+	entry.release_focus()
+	_fit_input.call_deferred()
+
+func _send() -> void:
+	if enabled and is_instance_valid(entry) and entry.editable:
+		_submit.call(entry.text.strip_edges())
+
+func _input_key(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and not event.shift_pressed:
+		if event.keycode in [KEY_ENTER, KEY_KP_ENTER]:
+			entry.accept_event()
+			_send()
+
+func _fit_input() -> void:
+	if not is_instance_valid(entry):
+		return
+	var rows := entry.get_line_count()
+	for i in entry.get_line_count():
+		rows += entry.get_line_wrap_count(i)
+	entry.custom_minimum_size.y = entry.get_line_height() * clampi(rows, 1, 6) + 10
+
+func _sync_source() -> void:
+	var log: Array = _gs.get("log")
+	var state: Object = _gs.get("state")
+	if state != _state or not is_same(log, _source) or _rows.size() > log.size():
+		_state = state
+		_source = log
+		_rows.clear()
+		_rows.resize(log.size())
+		_front.clear()
+		_waiting.clear()
+		_last_reply.clear()
+		_closed_day = 0
+		_dirty = true
+
+func close_day(day: int) -> void:
+	_closed_day = day
+
+func _can_retry() -> bool:
+	if not enabled or not _waiting.is_empty() or _last_reply.is_empty():
+		return false
+	var reply := _last_reply
+	if reply.day <= _closed_day or reply.day != int(_state.get("day")):
+		return false
+	for source in reply.sources:
+		if source == reply.extra.source_log_id:
+			if not reply.extras.has(reply.extra) or (reply.anchor != null and not _rows.has(reply.anchor)):
+				return false
+		elif not reply.rows.any(func(row): return row.source_log_id == source and _rows.has(row)):
+			return false
+	return true
+
+func _retry_reply() -> void:
+	_sync_source()
+	if not _can_retry():
+		return
+	var pending := _last_reply
+	_last_reply = {}
+	pending.attempt += 1
+	var first := true
+	for row in pending.rows:
+		if row.source_log_id in pending.sources:
+			row["display"] = "…" if first else ""
+			first = false
+	if pending.extra.source_log_id in pending.sources:
+		pending.extra["display"] = "…" if first else ""
+	pending.deadline = Time.get_ticks_msec() + (API_WAIT_MSEC if _call_api else WAIT_MSEC)
+	_waiting[pending.sequence] = pending
+	regenerate_button.disabled = true
+	_dirty = true
+	paint()
+	_regenerate.call({"record_type": "regenerate", "event_id": pending.event_id,
+		"sequence": pending.sequence, "attempt": pending.attempt, "sources": pending.sources.duplicate()})
+
+func track_message(text: String) -> Dictionary:
+	_sync_source()
+	var row := {"original": text}
+	if not _source.is_empty() and _source[-1] == text:
+		# The original append and any history trimming precede message_added.
+		while _rows.size() >= _source.size():
+			_rows.pop_front()
+		_rows.append(row)
+		_dirty = true
+	else:
+		# An unfamiliar writer must not receive replacements by textual match.
+		_rows.clear()
+		_rows.resize(_source.size())
+	_dirty = true
+	return row
+
+func hold(record: Dictionary) -> bool:
+	_sync_source()
+	if not enabled or not is_instance_valid(_label):
+		return false
+	var ids: Dictionary = {}
+	for segment in record.log_segments:
+		ids[segment.source_log_id] = true
+	var rows: Array = []
+	for row in _rows:
+		if row != null and ids.has(row.get("source_log_id", "")):
+			row["display"] = "…" if rows.is_empty() else ""
+			rows.append(row)
+	# The interpreter can use this display-only slot when no original line is suitable.
+	var anchor = null
+	var extras := _front
+	if not _source.is_empty():
+		if _rows[-1] == null:
+			_rows[-1] = {"original": _source[-1]}
+		anchor = _rows[-1]
+		if not anchor.has("extras"):
+			anchor["extras"] = []
+		extras = anchor.extras
+	var extra := {"source_log_id": record.event_id + ":fallback"}
+	if rows.is_empty():
+		extra["display"] = "…"
+	extras.append(extra)
+	_waiting[int(record.sequence)] = {"event_id": record.event_id, "rows": rows,
+		"anchor": anchor, "extras": extras, "extra": extra,
+		"sequence": int(record.sequence), "day": int(record.state_after.get("day", 0)), "attempt": 0,
+		"deadline": Time.get_ticks_msec() + (API_WAIT_MSEC if _call_api else WAIT_MSEC)}
+	_dirty = true
+	paint()
+	return true
+
+func tick(before_reply: Callable) -> Array:
+	_sync_source()
+	var applied: Array = []
+	var path := _directory.path_join("log_mode.json")
+	var mode = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else {}
+	var on: bool = mode is Dictionary and mode.get("enabled") == true
+	_call_api = mode is Dictionary and mode.get("call_api") == true
+	if on != enabled:
+		enabled = on
+		if not enabled:
+			for sequence in _waiting.keys():
+				var dropped: Dictionary = _waiting[sequence]
+				_release(sequence, {})
+				applied.append(_ack(dropped, []))
+			disarm()
+			_last_reply.clear()
+			_front.clear()
+			for row in _rows:
+				if row != null:
+					row.erase("display")
+					row.erase("extras")
+		_dirty = true
+	if is_instance_valid(input_row):
+		input_row.visible = enabled and _command_bar.is_visible_in_tree()
+	for sequence in _waiting.keys():
+		var pending: Dictionary = _waiting[sequence]
+		var suffix := "" if pending.attempt == 0 else "-%d" % pending.attempt
+		var reply_path := _directory.path_join("log_reply-%d%s.json" % [sequence, suffix])
+		if FileAccess.file_exists(reply_path):
+			var reply = JSON.parse_string(FileAccess.get_file_as_string(reply_path))
+			DirAccess.remove_absolute(reply_path)
+			if reply is Dictionary and reply.get("event_id") == pending.event_id and reply.get("lines") is Dictionary:
+				before_reply.call()
+				var sources := _release(sequence, reply.lines)
+				if not sources.is_empty():
+					pending["sources"] = sources
+					_last_reply = pending
+				applied.append(_ack(pending, sources))
+		if _waiting.has(sequence) and Time.get_ticks_msec() >= int(pending.deadline):
+			_release(sequence, {})
+			applied.append(_ack(pending, []))
+	if is_instance_valid(regenerate_button):
+		regenerate_button.visible = enabled
+		regenerate_button.disabled = not _can_retry()
+	paint()
+	return applied
+
+func _ack(pending: Dictionary, sources: Array) -> Dictionary:
+	return {"record_type": "reply_applied", "event_id": pending.event_id,
+		"attempt": pending.attempt, "sources": sources}
+
+func _release(sequence: int, replacement: Dictionary) -> Array:
+	var pending: Dictionary = _waiting[sequence]
+	var sources: Array = []
+	for row in pending.rows:
+		var text = replacement.get(row.source_log_id)
+		if text is String and _rows.has(row):
+			row["display"] = text
+			sources.append(row.source_log_id)
+		else:
+			row.erase("display")
+	var extra: Dictionary = pending.extra
+	var text = replacement.get(extra.source_log_id)
+	if text is String and (pending.anchor == null or _rows.has(pending.anchor)):
+		extra["display"] = text
+		sources.append(extra.source_log_id)
+	else:
+		pending.extras.erase(extra)
+	_waiting.erase(sequence)
+	_dirty = true
+	return sources
+
+func paint() -> void:
+	if not is_instance_valid(_label):
+		return
+	var expanded: bool = _overlay.get("expanded")
+	if not _dirty and expanded == _expanded and (not _painted or _label.text == _last_text):
+		return
+	_expanded = expanded
+	_dirty = false
+	var lines: Array = []
+	var refused: Dictionary = _gs.get("refused_lines").duplicate()
+	var changed := false
+	if enabled:
+		for extra in _front:
+			if extra.has("display"):
+				lines.append(extra.display)
+				changed = true
+	for index in _source.size():
+		var row = _rows[index] if enabled and index < _rows.size() else null
+		if row == null or _source[index] != row.original:
+			lines.append(_source[index])
+			continue
+		lines.append(row.get("display", row.original))
+		if row.has("display"):
+			if refused.has(row.original):
+				refused[row.display] = true
+			changed = true
+		for extra in row.get("extras", []):
+			if extra.has("display"):
+				lines.append(extra.display)
+				changed = true
+	if not changed:
+		if _painted:
+			_painted = false
+			_overlay.call("refresh")
+		return
+	if not expanded:
+		lines = lines.slice(-_collapsed_lines)
+	var styled := lines.map(func(line): return _overlay.call("_style_line", line))
+	var marked: String = _name_style.call("dialogue_lines", _state, styled, refused, _refused_color)
+	var linked: String = _terms.call("fill_tips", _state, marked)
+	_last_text = _wrap.call("apply", linked, true)
+	if _label.text != _last_text:
+		_label.text = _last_text
+		_label.scroll_to_line(maxi(0, _label.get_line_count() - 1))
+	_painted = true
+
+func snapshot() -> Dictionary:
+	if not is_instance_valid(_label):
+		return {}
+	return {"text": _label.get_parsed_text(), "markup": _label.text, "pending": _waiting.size(),
+		"input_visible": entry.is_visible_in_tree(), "input_path": str(entry.get_path()),
+		"index_below_commands": input_row.get_index() == _command_bar.get_index() + 1,
+		"input_height": entry.size.y, "input_armed": entry.editable, "exe_on_right": send_button.get_index() > entry.get_index(),
+		"regenerate_available": not regenerate_button.disabled,
+		"regenerate_below_log": regenerate_button.get_index() == _label.get_index() + 1}

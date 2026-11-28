@@ -1,0 +1,12 @@
+config_version=5
+
+[application]
+config/name="LLM Event Hook Fixture"
+run/main_scene="res://main.tscn"
+
+[autoload]
+GameState="*res://game_state.gd"
+LLMDebugEventObserver="*res://llm_debug/event_observer.gd"
+
+[debug]
+file_logging/enable_file_logging=false

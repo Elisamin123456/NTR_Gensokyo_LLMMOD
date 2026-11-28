@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "save_id": "debug-save-A",
+  "branch_id": "main",
+  "entity_id": "reimu",
+  "world": {"day": 1, "slot": "early", "room": "lounge"},
+  "entity": {
+    "name": "测试角色",
+    "traits": {"sociability": "aloof", "initiative": "passive"},
+    "stats": {"affection": 5, "mood": 50, "loneliness": 0},
+    "relation": "stranger",
+    "knowledge": []
+  },
+  "action": {"id": "talk", "source": "debug_preview", "outcome": "not_executed"},
+  "tags": ["stranger"],
+  "original_text": "这是供调试使用的原作日志占位文本。没有执行游戏行为。"
+}

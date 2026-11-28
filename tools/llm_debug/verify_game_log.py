@@ -1,0 +1,230 @@
+"""Verify the original log node through the normal CommandBar signal, headless only."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+from unittest.mock import Mock
+
+from .app import Debugger
+from .game_debug import LaunchProfile
+from .live_prompt import SavePromptScheduler
+from .prompt_interpreter import FORMAT_TAG
+from .prompt_scheduler import MODULE_ORDER
+from .setup_runtime import LOCAL
+from .verify_event_hook import wait_for
+
+
+def verify(profile=None, *, root=None):
+    root = root or LOCAL / "test_environment"
+    root.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="native-log-", dir=root))
+    profile = profile or LaunchProfile.load(LOCAL / "game_debug.json")
+    environment = {name: str(directory / name.lower()) for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP")}
+    for path in environment.values():
+        Path(path).mkdir()
+    script = Path(__file__).parent / "fixtures" / "native_log_probe.gd"
+    debugger = Debugger.__new__(Debugger)
+    debugger.profile = replace(profile, headless=True, environment=environment,
+                               bridge_dir=str(directory / "bridge"),
+                               engine_args=[*profile.engine_args, "--script", str(script)])
+    debugger.hook, debugger.channel = None, None
+    debugger.ready = False
+    debugger.scheduler = SavePromptScheduler(directory / "saves", "native-test")
+    for name in ("history", "status", "mod_enabled", "launch_button", "prompt_title", "event_box",
+                 "stats_box", "prompt_box", "response_box", "decoded_box"):
+        setattr(debugger, name, Mock())
+    debugger.history.curselection.return_value = ()
+    debugger.mod_enabled.get.return_value = True
+    debugger.toggle_game()
+    channel, hook = debugger.channel, debugger.hook
+    assert channel and hook, debugger.status.set.call_args
+    try:
+        def snapshot():
+            request_id = hook.request_snapshot()
+
+            def response():
+                data = hook.snapshot_response()
+                return data if data and data["request_id"] == request_id else None
+
+            return wait_for(response, timeout=3)
+
+        def next_command(after=0):
+            records, _ = hook.read_records()
+            return next((record for record in records if record["sequence"] > after
+                         and record["event"]["kind"] == "command"), None)
+
+        record = wait_for(next_command, timeout=14)
+        assert record.get("replace_requested") is True
+        held = snapshot()
+        assert "LLM_NATIVE_HOLD_CONFIRMED" in channel.read_stdout(), channel.read_stdout()
+        if not profile.native_autoplay:
+            assert "LLM_NATIVE_TITLE_START_CONFIRMED" in channel.read_stdout(), channel.read_stdout()
+        assert held["log_view"]["pending"] == 1 and "…" in held["log_view"]["text"]
+        assert held["log_view"]["index_below_commands"] and held["log_view"]["input_visible"]
+        assert held["log_view"]["exe_on_right"] and not held["log_view"]["input_armed"]
+        assert record["event"]["id"] == "talk" and record["player_input"] == "log hook test\nsecond line"
+        assert record["state_before"]["ap"] - record["state_after"]["ap"] == 1
+        original_line = FORMAT_TAG.sub("", record["log_segments"][0]["text"])
+        assert original_line not in held["log_view"]["text"].replace("\u2060", "")
+
+        # The normal debugger startup, Hook poll and render methods run with dummy window widgets.
+        debugger.read_session()
+        turn = next(turn for turn in debugger.turns if turn.parts["event"]["event_id"] == record["event_id"])
+        prompt = json.loads(turn.payload)
+        assert tuple(prompt) == MODULE_ORDER and turn.payload.count("\n\n") == len(MODULE_ORDER) - 1
+        assert prompt["system"].startswith("请你扮演") and prompt["character"].startswith("请你扮演以下角色：")
+        assert "修罗场反应：" in prompt["character"] and "当前位置：" in prompt["character"]
+        assert set(record["character_context"]["rival"]) == {"真命", "目标", "所托之事", "性欲", "强度", "性格"}
+        assert prompt["memory"] == "" and prompt["injected_prompt_mod"] == ""
+        assert prompt["input"] == record["player_input"] and prompt["event"].startswith("当前事件：")
+        assert "log hook test" not in prompt["event"] and "\n" not in prompt["event"]
+        assert prompt["state"] and all("：" in line for line in prompt["state"].splitlines())
+        assert "log_output" not in turn.payload and "system_dispatch" not in turn.payload
+        replies = turn.response["log_output"]
+        assert replies and all(row == {"dialogue": "对话内容", "action": "角色动作"} for row in replies)
+        marker = "「'对话内容'」角色动作"
+        player = record["state_after"]["pc"]
+        user = player.get("name") or player.get("short") or "玩家"
+        assert "\n请你以:'" in prompt["output_format"]
+        assert "增加了好感度" in prompt["output_format"]
+        assert prompt["output_format"].endswith(f"「你对{user}的对话」你的动作'的格式进行输出")
+
+        def replaced():
+            data = snapshot()
+            text = data["log_view"]["text"].replace("\u2060", "")
+            return data if data["log_view"]["pending"] == 0 and marker in text else None
+
+        final = wait_for(replaced, timeout=4)
+        assert original_line not in final["log_view"]["text"].replace("\u2060", "")
+        debugger.mod_enabled.get.return_value = False
+        debugger.toggle_mod()
+
+        def restored():
+            data = snapshot()
+            text = data["log_view"]["text"].replace("\u2060", "")
+            return data if not data["log_view"]["input_visible"] and marker not in text else None
+
+        raw = wait_for(restored, timeout=4)
+        assert original_line in raw["log_view"]["text"].replace("\u2060", "")
+        assert raw["log_view"]["text"] != final["log_view"]["text"]
+        for data in (final, raw):
+            assert data["state"] == held["state"]
+            assert data["original_log"] == held["original_log"]
+
+        debugger.mod_enabled.get.return_value = True
+        debugger.toggle_mod()
+        wait_for(lambda: snapshot()["log_view"]["input_visible"], timeout=4)
+        (hook.directory / "probe_blank").touch()
+        blank = wait_for(lambda: next_command(record["sequence"]), timeout=4)
+        assert blank["log_segments"] and not blank.get("replace_requested")
+        unmodified = snapshot()["log_view"]
+        assert unmodified["pending"] == 0
+        assert FORMAT_TAG.sub("", blank["log_segments"][0]["text"]) in unmodified["text"].replace("\u2060", "")
+        debugger.read_session()
+        blank_turn = next(turn for turn in debugger.turns if turn.parts["event"]["event_id"] == blank["event_id"])
+        blank_prompt = json.loads(blank_turn.payload)
+        assert blank_prompt["event"] and blank_prompt["state"]
+        assert blank_prompt["input"] == "" and blank_prompt["output_format"] == "保持原作输出。"
+        assert blank_turn.response is None and blank_turn.result["rendered_log"] == blank["log_segments"]
+        assert (debugger.scheduler.session_dir / "latest_prompt.json").read_text(encoding="utf-8") == blank_turn.payload
+
+        (hook.directory / "probe_timeout").touch()
+        late = wait_for(lambda: next_command(blank["sequence"]), timeout=4)
+        assert late["replace_requested"] and snapshot()["log_view"]["pending"] == 1
+        wrong_event = {**late, "event_id": "another-event"}
+        row = {**late["log_segments"][0], "text": "wrong-reply-marker"}
+        hook.publish_log_reply(wrong_event, [row])
+        fallback = wait_for(lambda: (data if (data := snapshot())["log_view"]["pending"] == 0 else None),
+                            timeout=7)
+        assert "wrong-reply-marker" not in fallback["log_view"]["text"]
+        terminal_log = FORMAT_TAG.sub("", late["log_segments"][0]["text"])
+        assert terminal_log in fallback["log_view"]["text"].replace("\u2060", "")
+
+        def verify_input(trigger, action, text, after):
+            (hook.directory / trigger).touch()
+            event = wait_for(lambda: next((row for row in hook.read_records()[0]
+                            if row["sequence"] > after and row["event"]["id"] == action), None), timeout=4)
+            assert event["replace_requested"] and event["player_input"] == text
+            waiting = snapshot()
+            assert waiting["log_view"]["pending"] == 1
+            debugger.read_session()
+            turn = next(turn for turn in debugger.turns
+                        if not isinstance(turn, dict) and turn.parts["event"]["event_id"] == event["event_id"])
+            modules = json.loads(turn.payload)
+            assert modules["input"] == text and modules["event"].startswith("当前事件：")
+            assert (debugger.scheduler.session_dir / "latest_prompt.json").read_text(encoding="utf-8") == turn.payload
+            applied = wait_for(lambda: next((item for item in hook.read_timeline()[0]
+                if item.get("record_type") == "reply_applied" and item.get("event_id") == event["event_id"]), None), timeout=4)
+            shown = snapshot()
+            assert shown["log_view"]["pending"] == 0
+            displayed = [row["text"] for row in turn.result["rendered_log"] if row["source_log_id"] in applied["sources"]]
+            assert displayed and all(text in shown["log_view"]["text"].replace("\u2060", "") for text in displayed)
+            assert any(line.startswith("请你以:'") for line in modules["output_format"].splitlines())
+            assert modules["output_format"].endswith("你的动作'的格式进行输出")
+            assert shown["state"] == waiting["state"] and shown["original_log"] == waiting["original_log"]
+            debugger.history.curselection.return_value = (len(debugger.records) - 1,)
+            debugger.select_event()
+            debugger.prompt_box.insert.assert_called_with("1.0", turn.payload)
+            assert json.loads(debugger.response_box.insert.call_args.args[1]) == turn.response
+            debugger.history.curselection.return_value = ()
+            return event, turn, modules, applied
+
+        mix, mixed, mixed_modules, _ = verify_input("probe_mix", "mix", "mix input", late["sequence"])
+        assert mix["log_segments"] and "\n" not in mixed_modules["event"]
+        assert "「" not in mixed_modules["output_format"]
+        assert mixed.response["log_output"] == [{"action": "角色动作"}]
+        assert any(row["text"].endswith("角色动作") for row in mixed.result["rendered_log"])
+        def unchanged(trigger, kind, after):
+            (hook.directory / trigger).touch()
+            row = wait_for(lambda: next((item for item in hook.read_records()[0]
+                           if item["sequence"] > after and item["event"]["kind"] == kind), None), timeout=4)
+            assert not row.get("replace_requested")
+            debugger.read_session()
+            inspected = next(turn for turn in debugger.turns if turn.parts["event"]["event_id"] == row["event_id"])
+            assert inspected.response is None and inspected.result["rendered_log"] == row["log_segments"]
+            return row
+
+        stepped = unchanged("probe_next", "next", mix["sequence"])
+        assert stepped["event"]["kind"] == "next"
+        empty, _, _, applied = verify_input("probe_silent", "silent_fixture", "silent input", stepped["sequence"])
+        assert empty["log_segments"] == []
+        assert applied["sources"] == [empty["event_id"] + ":fallback"]
+        notice = unchanged("probe_notice", "notice", empty["sequence"])
+        assert notice["event"]["kind"] == "notice"
+        assert notice["state_before"] == notice["state_after"]
+        assert any("这是只记入原作角色记忆的对白。" in json.dumps(journal, ensure_ascii=False)
+                   for journal in debugger.scheduler.character_memory.snapshot().values())
+        dining, dining_turn, dining_prompt, _ = verify_input("probe_dining", "g_talk", "dining input", notice["sequence"])
+        assert dining["state_before"]["pc"]["room"] == "dining"
+        assert dining["log_segments"] and not any("「" in row["text"] for row in dining["log_segments"])
+        assert "的对话」" in dining_prompt["output_format"]
+        assert dining_turn.response["log_output"] == [{"dialogue": "对话内容", "action": "角色动作"}]
+        output = channel.read_stdout()
+        assert "ERROR:" not in output, output
+        return {"native_command": "talk", "ap_spent": 1, "input_below_command_bar": True,
+                "native_log_held": True, "native_dialogue_and_action_template": True, "disable_restored_log": True,
+                "empty_input_preview_and_original_log": True, "wrong_event_rejected_and_timeout_restores_log": True,
+                "native_action_only_template": True, "native_next_preserves_output": True,
+                "silent_event_uses_display_only_slot": True, "debugger_prompt_panel_verified": True,
+                "native_notice_in_character_memory": True, "multiline_focus_enter_and_exe": True,
+                "dining_talk_without_native_dialogue": True, "native_attitude_changes_in_prompt": True,
+                "normal_debugger_startup": True, "native_new_game_from_title": not profile.native_autoplay,
+                "state_rng_and_original_log_preserved": True, "headless": True, "directory": str(directory)}
+    except (AssertionError, TimeoutError):
+        print(channel.read_stdout())
+        raise
+    finally:
+        channel.stop()
+
+
+def main(profile=None):
+    import sys
+    sys.stdout.reconfigure(encoding="utf-8")
+    report = verify(profile)
+    (LOCAL / "test_environment" / "native_log_verification.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

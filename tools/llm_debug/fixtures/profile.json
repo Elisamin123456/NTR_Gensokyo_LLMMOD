@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "steps": [{"op": "strip"}],
+  "metadata": {"purpose": "input-structure-research"}
+}
