@@ -10,6 +10,7 @@ var entry: TextEdit
 var send_button: Button
 var input_row: HBoxContainer
 var regenerate_button: Button
+var _reply_error: Label
 var _submit: Callable
 var _regenerate: Callable
 var _gs: Node
@@ -61,6 +62,12 @@ func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate
 	var log_column := _label.get_parent()
 	log_column.add_child(regenerate_button)
 	log_column.move_child(regenerate_button, _label.get_index() + 1)
+	_reply_error = Label.new()
+	_reply_error.name = "LLMReplyError"
+	_reply_error.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_reply_error.hide()
+	log_column.add_child(_reply_error)
+	log_column.move_child(_reply_error, regenerate_button.get_index() + 1)
 	input_row = HBoxContainer.new()
 	input_row.name = "LLMDialogueComposer"
 	entry = TextEdit.new()
@@ -136,6 +143,12 @@ func _sync_source() -> void:
 		_last_reply.clear()
 		_closed_day = 0
 		_dirty = true
+		_show_reply_error("")
+
+func _show_reply_error(message: String) -> void:
+	if is_instance_valid(_reply_error):
+		_reply_error.text = "" if message.is_empty() else "LLM 回复失败：" + message
+		_reply_error.visible = not message.is_empty()
 
 func close_day(day: int) -> void:
 	_closed_day = day
@@ -159,6 +172,7 @@ func _retry_reply() -> void:
 	if not _can_retry():
 		return
 	var pending := _last_reply
+	_show_reply_error("")
 	_last_reply = {}
 	pending.attempt += 1
 	var first := true
@@ -196,6 +210,7 @@ func hold(record: Dictionary) -> bool:
 	_sync_source()
 	if not enabled or not is_instance_valid(_label):
 		return false
+	_show_reply_error("")
 	var ids: Dictionary = {}
 	for segment in record.log_segments:
 		ids[segment.source_log_id] = true
@@ -241,6 +256,7 @@ func tick(before_reply: Callable) -> Array:
 				_release(sequence, {})
 				applied.append(_ack(dropped, []))
 			disarm()
+			_show_reply_error("")
 			_last_reply.clear()
 			_front.clear()
 			for row in _rows:
@@ -260,12 +276,14 @@ func tick(before_reply: Callable) -> Array:
 			if reply is Dictionary and reply.get("event_id") == pending.event_id and reply.get("lines") is Dictionary:
 				before_reply.call()
 				var sources := _release(sequence, reply.lines)
+				_show_reply_error(str(reply.get("error", "")))
 				if not sources.is_empty():
 					pending["sources"] = sources
 					_last_reply = pending
 				applied.append(_ack(pending, sources))
 		if _waiting.has(sequence) and Time.get_ticks_msec() >= int(pending.deadline):
 			_release(sequence, {})
+			_show_reply_error("等待回复超时")
 			applied.append(_ack(pending, []))
 	if is_instance_valid(regenerate_button):
 		regenerate_button.visible = enabled
@@ -348,6 +366,7 @@ func snapshot() -> Dictionary:
 	if not is_instance_valid(_label):
 		return {}
 	return {"text": _label.get_parsed_text(), "markup": _label.text, "pending": _waiting.size(),
+		"reply_error": _reply_error.text if _reply_error.is_visible_in_tree() else "",
 		"input_visible": entry.is_visible_in_tree(), "input_path": str(entry.get_path()),
 		"index_below_commands": input_row.get_index() == _command_bar.get_index() + 1,
 		"input_height": entry.size.y, "input_armed": entry.editable, "exe_on_right": send_button.get_index() > entry.get_index(),

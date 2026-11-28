@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from .app import Debugger
 from .event_hook import EventHookReader
 from .live_prompt import SavePromptScheduler
+from .prompt_interpreter import sample_response
 from .prompt_scheduler import MODULE_ORDER, compact_json
 from .test_prompt_pipeline import CATALOG, FEEDBACK, recorded_event
 
@@ -23,6 +24,10 @@ def next_record(sequence):
     return source
 
 
+def sample_api_client():
+    return Mock(reply=Mock(side_effect=lambda event, *_: compact_json(sample_response(event))))
+
+
 class LivePromptTests(unittest.TestCase):
     def test_prompt_placeholders_are_empty_and_each_save_is_independent(self):
         with TemporaryDirectory() as root:
@@ -31,10 +36,10 @@ class LivePromptTests(unittest.TestCase):
             self.assertEqual({p.name for p in a.blocks_dir.iterdir()}, {name + ".json" for name in MODULE_ORDER})
             for name in MODULE_ORDER:
                 self.assertFalse(a.read_blocks()[name])
-            first = a.capture(next_record(1), enabled=True, raw_input="A")
+            first = a.capture(next_record(1), enabled=True, raw_input="A", api_client=sample_api_client())
             a.acknowledge("run:1", ["run:1:0"])
             saved_a = (a.session_dir / "latest_prompt.json").read_bytes()
-            second = b.capture(next_record(2), enabled=True, raw_input="B")
+            second = b.capture(next_record(2), enabled=True, raw_input="B", api_client=sample_api_client())
             self.assertEqual((a.session_dir / "latest_prompt.json").read_bytes(), saved_a)
             self.assertEqual(a.read_blocks()["memory"],
                              [{"玩家说": "A", "角色回复": [{"角色": "ada", "正文": "Ada「'对话内容'」角色动作"}]}])
@@ -55,7 +60,7 @@ class LivePromptTests(unittest.TestCase):
     def test_hook_poll_processes_each_event_without_preview_and_mode_gates_mock(self):
         with TemporaryDirectory() as root:
             root = Path(root)
-            scheduler = SavePromptScheduler(root, "slot-1", catalog=CATALOG)
+            scheduler = SavePromptScheduler(root, "slot-1", catalog=CATALOG, allow_mock=True)
             stream = root / "events.jsonl"
             first, second, third = (next_record(i) for i in range(1, 4))
             for record in (first, second, third):
@@ -85,7 +90,9 @@ class LivePromptTests(unittest.TestCase):
                 self.assertEqual(turn.result["rendered_log"][1]["text"], FEEDBACK)
             reply = json.loads((root / "log_reply-2.json").read_bytes())
             self.assertEqual(reply["event_id"], "run:2")
-            self.assertEqual(reply["lines"]["run:2:0"], "Ada「'对话内容'」角色动作")
+            self.assertEqual(reply["lines"], {})
+            scheduler.acknowledge("run:2", ["run:2:0"])
+            self.assertEqual(scheduler.history, [])
 
             app.mod_enabled.get.return_value = False
             with stream.open("a", encoding="utf-8") as output:
@@ -156,7 +163,7 @@ class LivePromptTests(unittest.TestCase):
 
     def test_input_on_a_silent_event_gets_one_display_only_slot(self):
         with TemporaryDirectory() as root:
-            scheduler = SavePromptScheduler(root, "game", catalog=CATALOG)
+            scheduler = SavePromptScheduler(root, "game", catalog=CATALOG, allow_mock=True)
             record = next_record(1)
             record["log_segments"] = []
             record["event"] = {"kind": "next", "id": "", "entity_id": ""}
@@ -175,10 +182,10 @@ class LivePromptTests(unittest.TestCase):
             first = "a" * 64
             second = "b" * 64
             a = SavePromptScheduler(root, "game", catalog=CATALOG)
-            a.capture(next_record(1), enabled=True, raw_input="保存的 A")
+            a.capture(next_record(1), enabled=True, raw_input="保存的 A", api_client=sample_api_client())
             a.acknowledge("run:1", ["run:1:0"])
             a.checkpoint(first)
-            a.capture(next_record(2), enabled=True, raw_input="没有展示的 B")
+            a.capture(next_record(2), enabled=True, raw_input="没有展示的 B", api_client=sample_api_client())
             a.checkpoint(second)
             a.acknowledge("run:2", ["run:2:0"])
             a.checkpoint(first)
@@ -210,7 +217,7 @@ class LivePromptTests(unittest.TestCase):
             a = SavePromptScheduler(root, "game", catalog=CATALOG)
             a.bind(EventHookReader(root))
             for record in (first, tail):
-                a.capture(record, enabled=True, raw_input=record["player_input"])
+                a.capture(record, enabled=True, raw_input=record["player_input"], api_client=sample_api_client())
             marks = [first, {"record_type": "reply_applied", "event_id": "run:1", "sources": ["run:1:0"]},
                      {"record_type": "checkpoint", "key": key},
                      tail, {"record_type": "reply_applied", "event_id": "run:2", "sources": ["run:2:0"]}]

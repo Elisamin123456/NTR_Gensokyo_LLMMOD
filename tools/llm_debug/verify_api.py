@@ -17,7 +17,7 @@ from .verify_event_hook import wait_for
 
 
 @contextmanager
-def local_api():
+def local_api(action="远程角色动作"):
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -44,10 +44,15 @@ def local_api():
                 content = json.dumps({actor: "我记下了今天发生的事。" for actor in schema["schema"]["properties"]},
                                      ensure_ascii=False)
             elif "response_format" in body:
+                prompt = json.loads(body["messages"][-1]["content"])
+                if prompt["input"] == "API 故障测试":
+                    self.reply({"error": {"message": "unavailable"}}, status=503)
+                    return
                 turns = sum(1 for _, _, item in calls
                             if item and item.get("response_format", {}).get("json_schema", {}).get("name") == "roleplay_log")
-                content = json.dumps({"log_output": [{"dialogue": f"远程角色对白{turns}", "action": "远程角色动作"}]},
-                                     ensure_ascii=False)
+                template = prompt["output_format"].split("请你以:'", 1)[-1].splitlines()
+                rows = [{"dialogue": f"远程角色对白{turns}", "action": action} for _ in template]
+                content = json.dumps({"log_output": rows}, ensure_ascii=False)
             else:
                 content = "连接测试成功"
             self.reply({"choices": [{"message": {"content": content}}]})
@@ -76,7 +81,7 @@ def verify():
                                    engine_args=[*profile.engine_args, "--script", str(fixture)],
                                    game_args=[*profile.game_args, "--llm-test-url=" + endpoint])
         debugger.hook, debugger.channel, debugger.api, debugger.ready = None, None, bridge, False
-        debugger.scheduler = SavePromptScheduler(directory / "saves", "native-api")
+        debugger.scheduler = SavePromptScheduler(directory / "saves", "native-api", allow_mock=True)
         for name in ("history", "status", "mod_enabled", "call_api", "launch_button", "prompt_title", "event_box",
                      "stats_box", "prompt_box", "response_box", "decoded_box"):
             setattr(debugger, name, Mock())
@@ -134,6 +139,17 @@ def verify():
             assert "远程角色对白3" not in memory and "远程角色对白4" in memory
             assert all("远程角色对白3" not in note.read_text(encoding="utf-8")
                        for note in debugger.scheduler.character_memory.directory.glob("*.md"))
+            (debugger.hook.directory / "probe_failure").touch()
+
+            def failed():
+                debugger.read_session()
+                stdout = channel.read_stdout()
+                assert "ERROR:" not in stdout, stdout
+                return "API_HTTP_ERROR_VERIFIED" in stdout
+
+            wait_for(failed, timeout=8)
+            assert len(calls) == 8 and len(debugger.scheduler.history) == 3
+            assert debugger.turns[-1].response is None and "HTTP 503" in debugger.turns[-1].result["error"]
             debugger.call_api.get.return_value = False
             debugger.toggle_api()
             assert not bridge.settings().call_api
@@ -143,10 +159,12 @@ def verify():
                 debugger.read_session()
                 stdout = channel.read_stdout()
                 assert "ERROR:" not in stdout, stdout
-                return "API_SWITCH_OFF_VERIFIED" in stdout and len(debugger.scheduler.history) == 4
+                return "API_SWITCH_OFF_VERIFIED" in stdout and len(debugger.scheduler.history) == 3
 
             wait_for(mock_done, timeout=8)
-            assert len(calls) == 7
+            assert len(calls) == 8
+            assert debugger.turns[-1].response["log_output"] == [{"dialogue": "对话内容", "action": "角色动作"}]
+            assert debugger.turns[-1].result["api"] is False
             debugger.call_api.get.return_value = True
             debugger.toggle_api()
             (debugger.hook.directory / "probe_daily").touch()
@@ -159,7 +177,7 @@ def verify():
                     journal["summaries"] for journal in debugger.scheduler.character_memory.snapshot().values())
 
             wait_for(day_done, timeout=10)
-            assert len(calls) == 8 and calls[-1][2]["response_format"]["json_schema"]["name"] == "daily_memory"
+            assert len(calls) == 9 and calls[-1][2]["response_format"]["json_schema"]["name"] == "daily_memory"
             assert "第一轮 API 游戏对话" in calls[-1][2]["messages"][0]["content"]
             assert "远程角色对白3" not in calls[-1][2]["messages"][0]["content"]
             assert "远程角色对白4" in calls[-1][2]["messages"][0]["content"]
@@ -173,7 +191,8 @@ def verify():
     return {"game_and_debugger_shared_api_settings": True, "native_api_log": True,
             "model_list_and_key_persisted": True, "native_custom_pages_saved": True,
             "per_character_journal_in_prompt": True, "empty_input_skips_http": True,
-            "switch_to_mock_skips_http": True, "native_day_end_summary_once": True,
+            "mock_only_in_debugger": True, "http_failure_keeps_native_log_and_shows_error": True,
+            "native_day_end_summary_once": True,
             "native_regenerate_replaced_log_memory_and_preserved_state": True,
             "local_http_requests": len(calls)}
 

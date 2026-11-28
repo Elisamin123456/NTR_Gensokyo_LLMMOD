@@ -45,8 +45,6 @@ func _run() -> void:
 		push_error("In-game chat test did not show the API response")
 		quit(1)
 		return
-	api.get("_mode").button_pressed = true
-	await _settings_finished(api)
 	print("API_SETTINGS_VERIFIED")
 	var gs := root.get_node("GameState")
 	var bar: Control = main.get("command_bar")
@@ -138,6 +136,19 @@ func _run() -> void:
 		quit(1)
 		return
 	print("API_REGENERATE_VERIFIED")
+	while not FileAccess.file_exists(bridge.path_join("probe_failure")):
+		await process_frame
+	bar.emit_signal("command_pressed", command)
+	entry.text = "API 故障测试"
+	send.pressed.emit()
+	while retry_view.snapshot().pending > 0:
+		await process_frame
+	var failed: Dictionary = retry_view.snapshot()
+	if not "HTTP 503" in failed.reply_error or "HTTP 503" in failed.text or "「'对话内容'」角色动作" in failed.text:
+		push_error("HTTP failure must show a separate error and keep the native log")
+		quit(1)
+		return
+	print("API_HTTP_ERROR_VERIFIED")
 	while not FileAccess.file_exists(bridge.path_join("probe_mock")):
 		await process_frame
 	bar.emit_signal("command_pressed", command)
@@ -146,9 +157,9 @@ func _run() -> void:
 	var view = observer.get("_view")
 	while view.snapshot().pending > 0:
 		await process_frame
-	var visible: String = view.snapshot().text.replace("\u2060", "")
-	if not "「'对话内容'」角色动作" in visible:
-		push_error("Mock response did not reach the log after API was disabled")
+	var offline: Dictionary = view.snapshot()
+	if "「'对话内容'」角色动作" in offline.text.replace("\u2060", "") or not offline.reply_error.is_empty():
+		push_error("Mock replies must stay in the debugger after API is disabled")
 		quit(1)
 		return
 	print("API_SWITCH_OFF_VERIFIED")

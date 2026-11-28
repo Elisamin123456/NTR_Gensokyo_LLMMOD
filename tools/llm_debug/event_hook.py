@@ -132,11 +132,12 @@ class EventHookReader:
     def set_log_mode(self, enabled, call_api=False):
         self._write_json("log_mode.json", {"enabled": bool(enabled), "call_api": bool(call_api)})
 
-    def publish_log_reply(self, record, rendered_log, attempt=0):
+    def publish_log_reply(self, record, rendered_log, attempt=0, *, error=""):
         suffix = f"-{attempt}" if attempt else ""
         self._write_json(f'log_reply-{int(record["sequence"])}{suffix}.json', {
             "event_id": record["event_id"],
             "lines": {line["source_log_id"]: line["text"] for line in rendered_log},
+            "error": error,
         })
 
     def request_snapshot(self) -> str:

@@ -32,7 +32,7 @@ def run_window(data_dir, mode, profile):
     if mode == "play":
         root.withdraw()
     app = Debugger(root, profile, "release", save_root=data_dir / "mod_saves",
-                   api_path=data_dir / "api_settings.json")
+                   api_path=data_dir / "api_settings.json", allow_mock=mode == "debug")
     app.toggle_game()
     if app.channel is None:
         messagebox.showerror("日志 Mod", app.status.get(), parent=root)

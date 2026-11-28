@@ -106,8 +106,8 @@ class APIClient:
                        model=self.settings.model if self.settings.model in models else models[0])
 
     def chat(self, messages, response_format=None):
-        if not self.settings.model:
-            raise APIError("请在 API 设置中连接并选择模型")
+        if not self.settings.address.strip() or not self.settings.model.strip():
+            raise APIError("请在「LLM API」设置中连接并选择模型")
         body = {"model": self.settings.model, "messages": messages}
         if response_format:
             body["response_format"] = response_format

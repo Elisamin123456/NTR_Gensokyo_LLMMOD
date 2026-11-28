@@ -78,7 +78,7 @@ func _run() -> void:
 		quit(1)
 		return
 	print("LLM_NATIVE_HOLD_CONFIRMED")
-	for trigger in ["probe_blank", "probe_timeout", "probe_mix", "probe_next", "probe_silent", "probe_notice", "probe_dining"]:
+	for trigger in ["probe_blank", "probe_timeout", "probe_mix", "probe_next", "probe_silent", "probe_notice", "probe_dining", "probe_no_api"]:
 		while not FileAccess.file_exists(bridge.path_join(trigger)):
 			await process_frame
 		if trigger == "probe_mix":
@@ -90,10 +90,11 @@ func _run() -> void:
 		if trigger == "probe_next":
 			gs.call("next_slot")
 			continue
-		if trigger == "probe_silent":
+		if trigger in ["probe_silent", "probe_no_api"]:
 			observer.set("_submitted_input", "silent input")
 			# Fixture-only: exercise the display path for a settlement without message_added.
-			observer.call("_queue_record", {"kind":"state_changed", "id":"silent_fixture", "entity_id":""},
+			var id := "silent_fixture" if trigger == "probe_silent" else "no_api_fixture"
+			observer.call("_queue_record", {"kind":"state_changed", "id":id, "entity_id":""},
 				[], gs.get("state").call("to_dict"))
 			continue
 		if trigger == "probe_notice":
@@ -119,6 +120,9 @@ func _run() -> void:
 		command_bar.emit_signal("command_pressed", command)
 		input.text = "timeout test" if trigger == "probe_timeout" else ""
 		send.pressed.emit()
+		if trigger == "probe_timeout":
+			for pending in view.get("_waiting").values():
+				pending.deadline = Time.get_ticks_msec() + 2500
 
 func _start_from_title(main: Node) -> bool:
 	var title: Control = main.get_node("Title")

@@ -5,16 +5,24 @@ from pathlib import Path
 import tempfile
 from unittest.mock import Mock
 
+from .api_client import APISettings
+from .api_settings import SettingsBridge
 from .app import Debugger
 from .game_debug import LaunchProfile
 from .live_prompt import SavePromptScheduler
 from .prompt_interpreter import FORMAT_TAG
 from .prompt_scheduler import MODULE_ORDER
 from .setup_runtime import LOCAL
+from .verify_api import local_api
 from .verify_event_hook import wait_for
 
 
 def verify(profile=None, *, root=None):
+    with local_api(action="验收动作") as (endpoint, calls):
+        return _verify(profile, root, endpoint, calls)
+
+
+def _verify(profile, root, endpoint, calls):
     root = root or LOCAL / "test_environment"
     root.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="native-log-", dir=root))
@@ -29,8 +37,11 @@ def verify(profile=None, *, root=None):
                                engine_args=[*profile.engine_args, "--script", str(script)])
     debugger.hook, debugger.channel = None, None
     debugger.ready = False
+    debugger.allow_mock = profile.native_autoplay
+    debugger.api = SettingsBridge(directory / "api_settings.json")
+    APISettings(address=endpoint, model="test-a", call_api=profile.native_autoplay).save(debugger.api.path)
     debugger.scheduler = SavePromptScheduler(directory / "saves", "native-test")
-    for name in ("history", "status", "mod_enabled", "launch_button", "prompt_title", "event_box",
+    for name in ("history", "status", "mod_enabled", "call_api", "launch_button", "prompt_title", "event_box",
                  "stats_box", "prompt_box", "response_box", "decoded_box"):
         setattr(debugger, name, Mock())
     debugger.history.curselection.return_value = ()
@@ -39,6 +50,14 @@ def verify(profile=None, *, root=None):
     channel, hook = debugger.channel, debugger.hook
     assert channel and hook, debugger.status.set.call_args
     try:
+        def turn_for(record):
+            def processed():
+                debugger.read_session()
+                return next((turn for turn in debugger.turns if not isinstance(turn, dict)
+                             and turn.parts["event"]["event_id"] == record["event_id"]), None)
+
+            return wait_for(processed, timeout=7)
+
         def snapshot():
             request_id = hook.request_snapshot()
 
@@ -68,8 +87,8 @@ def verify(profile=None, *, root=None):
         assert original_line not in held["log_view"]["text"].replace("\u2060", "")
 
         # The normal debugger startup, Hook poll and render methods run with dummy window widgets.
-        debugger.read_session()
-        turn = next(turn for turn in debugger.turns if turn.parts["event"]["event_id"] == record["event_id"])
+        turn = turn_for(record)
+        assert turn.result["api"] and calls
         prompt = json.loads(turn.payload)
         assert tuple(prompt) == MODULE_ORDER and turn.payload.count("\n\n") == len(MODULE_ORDER) - 1
         assert prompt["system"].startswith("请你扮演") and prompt["character"].startswith("请你扮演以下角色：")
@@ -81,8 +100,8 @@ def verify(profile=None, *, root=None):
         assert prompt["state"] and all("：" in line for line in prompt["state"].splitlines())
         assert "log_output" not in turn.payload and "system_dispatch" not in turn.payload
         replies = turn.response["log_output"]
-        assert replies and all(row == {"dialogue": "对话内容", "action": "角色动作"} for row in replies)
-        marker = "「'对话内容'」角色动作"
+        assert replies and all(row == {"dialogue": "远程角色对白1", "action": "验收动作"} for row in replies)
+        marker = "「'远程角色对白1'」验收动作"
         player = record["state_after"]["pc"]
         user = player.get("name") or player.get("short") or "玩家"
         assert "\n请你以:'" in prompt["output_format"]
@@ -115,13 +134,14 @@ def verify(profile=None, *, root=None):
         debugger.toggle_mod()
         wait_for(lambda: snapshot()["log_view"]["input_visible"], timeout=4)
         (hook.directory / "probe_blank").touch()
+        calls_before_blank = len(calls)
         blank = wait_for(lambda: next_command(record["sequence"]), timeout=4)
         assert blank["log_segments"] and not blank.get("replace_requested")
         unmodified = snapshot()["log_view"]
         assert unmodified["pending"] == 0
         assert FORMAT_TAG.sub("", blank["log_segments"][0]["text"]) in unmodified["text"].replace("\u2060", "")
-        debugger.read_session()
-        blank_turn = next(turn for turn in debugger.turns if turn.parts["event"]["event_id"] == blank["event_id"])
+        blank_turn = turn_for(blank)
+        assert len(calls) == calls_before_blank
         blank_prompt = json.loads(blank_turn.payload)
         assert blank_prompt["event"] and blank_prompt["state"]
         assert blank_prompt["input"] == "" and blank_prompt["output_format"] == "保持原作输出。"
@@ -139,6 +159,8 @@ def verify(profile=None, *, root=None):
         assert "wrong-reply-marker" not in fallback["log_view"]["text"]
         terminal_log = FORMAT_TAG.sub("", late["log_segments"][0]["text"])
         assert terminal_log in fallback["log_view"]["text"].replace("\u2060", "")
+        assert "等待回复超时" in fallback["log_view"]["reply_error"]
+        turn_for(late)
 
         def verify_input(trigger, action, text, after):
             (hook.directory / trigger).touch()
@@ -147,9 +169,7 @@ def verify(profile=None, *, root=None):
             assert event["replace_requested"] and event["player_input"] == text
             waiting = snapshot()
             assert waiting["log_view"]["pending"] == 1
-            debugger.read_session()
-            turn = next(turn for turn in debugger.turns
-                        if not isinstance(turn, dict) and turn.parts["event"]["event_id"] == event["event_id"])
+            turn = turn_for(event)
             modules = json.loads(turn.payload)
             assert modules["input"] == text and modules["event"].startswith("当前事件：")
             assert (debugger.scheduler.session_dir / "latest_prompt.json").read_text(encoding="utf-8") == turn.payload
@@ -172,15 +192,14 @@ def verify(profile=None, *, root=None):
         mix, mixed, mixed_modules, _ = verify_input("probe_mix", "mix", "mix input", late["sequence"])
         assert mix["log_segments"] and "\n" not in mixed_modules["event"]
         assert "「" not in mixed_modules["output_format"]
-        assert mixed.response["log_output"] == [{"action": "角色动作"}]
-        assert any(row["text"].endswith("角色动作") for row in mixed.result["rendered_log"])
+        assert mixed.response["log_output"] == [{"action": "验收动作"}]
+        assert any(row["text"].endswith("验收动作") for row in mixed.result["rendered_log"])
         def unchanged(trigger, kind, after):
             (hook.directory / trigger).touch()
             row = wait_for(lambda: next((item for item in hook.read_records()[0]
                            if item["sequence"] > after and item["event"]["kind"] == kind), None), timeout=4)
             assert not row.get("replace_requested")
-            debugger.read_session()
-            inspected = next(turn for turn in debugger.turns if turn.parts["event"]["event_id"] == row["event_id"])
+            inspected = turn_for(row)
             assert inspected.response is None and inspected.result["rendered_log"] == row["log_segments"]
             return row
 
@@ -198,7 +217,20 @@ def verify(profile=None, *, root=None):
         assert dining["state_before"]["pc"]["room"] == "dining"
         assert dining["log_segments"] and not any("「" in row["text"] for row in dining["log_segments"])
         assert "的对话」" in dining_prompt["output_format"]
-        assert dining_turn.response["log_output"] == [{"dialogue": "对话内容", "action": "角色动作"}]
+        assert dining_turn.response["log_output"][0]["action"] == "验收动作"
+        assert dining_turn.response["log_output"][0]["dialogue"].startswith("远程角色对白")
+        if not debugger.allow_mock:
+            APISettings().save(debugger.api.path)
+            previous_calls = len(calls)
+            (hook.directory / "probe_no_api").touch()
+            no_api = wait_for(lambda: next((row for row in hook.read_records()[0]
+                              if row["event"]["id"] == "no_api_fixture"), None), timeout=4)
+            failed = turn_for(no_api)
+            assert failed.response is None and "连接并选择模型" in failed.result["error"]
+            error = wait_for(lambda: (view if (view := snapshot()["log_view"])["reply_error"] else None), timeout=4)
+            assert "连接并选择模型" in error["reply_error"]
+            assert "对话内容" not in error["text"] and "角色动作" not in error["text"]
+            assert "连接并选择模型" not in error["text"] and len(calls) == previous_calls
         output = channel.read_stdout()
         assert "ERROR:" not in output, output
         return {"native_command": "talk", "ap_spent": 1, "input_below_command_bar": True,
@@ -207,6 +239,7 @@ def verify(profile=None, *, root=None):
                 "native_action_only_template": True, "native_next_preserves_output": True,
                 "silent_event_uses_display_only_slot": True, "debugger_prompt_panel_verified": True,
                 "native_notice_in_character_memory": True, "multiline_focus_enter_and_exe": True,
+                "missing_api_shows_game_error": not debugger.allow_mock,
                 "dining_talk_without_native_dialogue": True, "native_attitude_changes_in_prompt": True,
                 "normal_debugger_startup": True, "native_new_game_from_title": not profile.native_autoplay,
                 "state_rng_and_original_log_preserved": True, "headless": True, "directory": str(directory)}
@@ -215,6 +248,7 @@ def verify(profile=None, *, root=None):
         raise
     finally:
         channel.stop()
+        debugger.api.pool.shutdown()
 
 
 def main(profile=None):

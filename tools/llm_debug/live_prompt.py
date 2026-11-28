@@ -101,10 +101,11 @@ class LiveTurn:
 
 
 class SavePromptScheduler:
-    def __init__(self, root, save_id, *, catalog=None, locale="zh_CN", model=None):
+    def __init__(self, root, save_id, *, catalog=None, locale="zh_CN", model=None, allow_mock=False):
         self.save_id = save_id
         self.catalog = load_character_catalog(locale=locale) if catalog is None else catalog
         self.model = model
+        self.allow_mock = allow_mock
         self.memory_epoch = 0
         self.directory = save_directory(root, save_id)
         self.custom_prompt = CustomPrompt(self.directory / "custom_prompt.json")
@@ -348,15 +349,19 @@ class SavePromptScheduler:
         result = {"rendered_log": parts["event"]["log_segments"]}
         if active:
             try:
-                if api_client:
+                if api_client is not None:
                     raw = api_client.reply(event, payload, ())
+                elif self.model is not None:
+                    raw = self.model(payload)
+                elif self.allow_mock:
+                    raw = compact_json(sample_response(event))
                 else:
-                    raw = self.model(payload) if self.model is not None else compact_json(sample_response(event))
+                    raise ValueError("请在「LLM API」设置中连接并选择模型")
                 result = interpret_response(event, raw)
                 response = parse_json(raw)
             except (OSError, ValueError) as exc:
                 result["error"] = str(exc)
-            segments = result["log_output"]["segments"] if response else []
+            segments = result["log_output"]["segments"] if response and api_client is not None else []
         else:
             segments = []
         native = stage(event, text)
@@ -365,7 +370,7 @@ class SavePromptScheduler:
                 entry["replies"] = [row for row in entry["replies"] if row["source"] in replaced]
         if record.get("replace_requested") or segments:
             self.pending[event_id] = {"玩家说": text, "day": int(record["state_after"].get("day", self.day)),
-                                     "attempt": attempt, "角色记忆": stage(event, text, response) if response else {},
+                                     "attempt": attempt, "角色记忆": stage(event, text, response) if segments else {},
                                      "原作角色记忆": native,
                                      "角色回复": [{"角色": row["speaker_id"], "正文": row["text"],
                                                  "source": row["source_log_id"].split("#", 1)[0]}

@@ -7,14 +7,22 @@ import tempfile
 from unittest.mock import Mock
 import uuid
 
+from .api_client import APISettings
+from .api_settings import SettingsBridge
 from .app import Debugger
 from .game_debug import LaunchProfile, start_test_game
 from .live_prompt import SavePromptScheduler
 from .setup_runtime import LOCAL
+from .verify_api import local_api
 from .verify_event_hook import wait_for
 
 
 def verify():
+    with local_api() as (endpoint, _):
+        return _verify(endpoint)
+
+
+def _verify(endpoint):
     root = LOCAL / "test_environment"
     directory = Path(tempfile.mkdtemp(prefix="save-memory-", dir=root))
     profile = LaunchProfile.load(LOCAL / "game_debug.json")
@@ -29,13 +37,16 @@ def verify():
         channel = start_test_game(profile)
         app = Debugger.__new__(Debugger)
         app.hook, app.channel = channel.event_hook(), channel
+        app.api = SettingsBridge(directory / "api_settings.json")
+        APISettings(address=endpoint, model="test-a", call_api=True).save(app.api.path)
         app.scheduler = SavePromptScheduler(directory / "mod", "test")
         app.scheduler.bind(app.hook)
         app.records, app.turns, app.ready, app.offset = [], [], True, 0
         app.history, app.status, app.select_event, app.mod_enabled, app.stats_box = (Mock() for _ in range(5))
+        app.call_api = Mock()
         app.history.curselection.return_value = ()
         app.mod_enabled.get.return_value = True
-        app.hook.set_log_mode(True)
+        app.hook.set_log_mode(True, True)
         wait_for(lambda: (app.hook.directory / "observer_ready.json").exists())
         return app
 
@@ -70,6 +81,7 @@ def verify():
         perform(first, "talk", text="直接退出前未保存", expected=lambda: len(messages(first)) == 2)
     finally:
         first.channel.stop()
+        first.api.pool.shutdown()
     second = open_game()
     try:
         assert messages(second) == []
@@ -92,6 +104,7 @@ def verify():
         assert second.scheduler.read_blocks()["event"]["event_id"] == quick_event
     finally:
         second.channel.stop()
+        second.api.pool.shutdown()
     return {"headless": True, "native_save_menu": True, "unsaved_tail_discarded": True,
             "restart_restored_saved_event_and_dialogue": True, "identical_blob_in_other_slot_stayed_empty": True,
             "original_checkpoint_retained": True, "native_quick_save_restored": True, "directory": str(directory)}

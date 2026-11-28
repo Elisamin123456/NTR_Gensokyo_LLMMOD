@@ -29,20 +29,26 @@ def json_box(parent, height=12):
 
 
 def reply_lines(turn):
-    if isinstance(turn, dict) or turn.response is None:
+    if isinstance(turn, dict) or turn.response is None or not turn.result.get("api"):
         return []
     sources = {row["source_log_id"].split("#", 1)[0] for row in turn.result["log_output"]["segments"]}
     return [line for line in turn.result["rendered_log"] if line["source_log_id"] in sources]
 
 
+def publish_turn(hook, record, turn, attempt=0):
+    result = turn if isinstance(turn, dict) else turn.result
+    hook.publish_log_reply(record, reply_lines(turn), attempt, error=result.get("error", ""))
+
+
 class Debugger:
     api = None
+    allow_mock = True
     _api_turn = None
     _daily_work = None
     _deferred = ()
     _log_mode = None
 
-    def __init__(self, root, profile, save_id=DEFAULT_SAVE_ID, *, enable_mod=True,
+    def __init__(self, root, profile, save_id=DEFAULT_SAVE_ID, *, enable_mod=True, allow_mock=True,
                  save_root=SAVE_ROOT, api_path=API_PATH):
         self.root, self.profile = root, profile
         self.channel = None
@@ -52,7 +58,8 @@ class Debugger:
         self.turns = []
         self.offset = 0
         self.save_root = save_root
-        self.scheduler = SavePromptScheduler(save_root, save_id)
+        self.allow_mock = allow_mock
+        self.scheduler = SavePromptScheduler(save_root, save_id, allow_mock=allow_mock)
         self.api = SettingsBridge(api_path)
         self.save_id = tk.StringVar(value=save_id)
         self.active_save = tk.StringVar(value=f"当前配置 {save_id}")
@@ -71,8 +78,9 @@ class Debugger:
         self.launch_button.pack(side="left")
         ttk.Checkbutton(toolbar, text="启用 Mod", variable=self.mod_enabled,
                         command=self.toggle_mod).pack(side="left", padx=10)
-        ttk.Checkbutton(toolbar, text="调用API", variable=self.call_api,
-                        command=self.toggle_api).pack(side="left", padx=5)
+        if self.allow_mock:
+            ttk.Checkbutton(toolbar, text="调用API", variable=self.call_api,
+                            command=self.toggle_api).pack(side="left", padx=5)
         ttk.Button(toolbar, text="API 设置", command=lambda: show_settings(root, self.api)).pack(side="left", padx=5)
         save_entry = ttk.Entry(toolbar, textvariable=self.save_id, width=16)
         save_entry.pack(side="left")
@@ -123,10 +131,13 @@ class Debugger:
     def toggle_mod(self):
         try:
             if self.hook:
-                self.sync_log_mode(self.api.settings().call_api if self.api else False)
+                self.sync_log_mode(self.uses_api(self.api.settings() if self.api else None))
         except OSError as exc:
             self.status.set(f"游戏内开关更新失败：{exc}")
         self.select_event()
+
+    def uses_api(self, settings):
+        return settings is not None and (not self.allow_mock or settings.call_api)
 
     def sync_log_mode(self, call_api):
         mode = (self.mod_enabled.get(), call_api)
@@ -149,7 +160,7 @@ class Debugger:
             self.status.set("请停止游戏后切换 Mod 配置。原作读档会自动切换对话记忆。")
             return
         try:
-            scheduler = SavePromptScheduler(self.save_root, save_id)
+            scheduler = SavePromptScheduler(self.save_root, save_id, allow_mock=self.allow_mock)
             if self.hook:
                 self.read_session()
         except (OSError, ValueError) as exc:
@@ -194,11 +205,13 @@ class Debugger:
 
     def read_session(self):
         settings = None
+        call_api = False
         if self.api:
             self.api.poll_game(self.hook)
             settings = self.api.settings()
-            self.call_api.set(settings.call_api)
-            self.sync_log_mode(settings.call_api)
+            call_api = self.uses_api(settings)
+            self.call_api.set(call_api)
+            self.sync_log_mode(call_api)
         if self._daily_work:
             if not self._daily_work.done():
                 return
@@ -239,7 +252,7 @@ class Debugger:
                             try:
                                 if index == 0 and finished is not None:
                                     turn = finished
-                                elif enabled and settings and settings.call_api:
+                                elif enabled and call_api:
                                     self._api_turn = self.api.pool.submit(self.scheduler.regenerate, original, previous,
                                                                           record, api_client=APIClient(settings))
                                     self._deferred = records[index:]
@@ -252,7 +265,7 @@ class Debugger:
                             self.turns[position] = turn
                             if selected == (position,):
                                 self.select_event()
-                    self.hook.publish_log_reply(record, reply_lines(turn), record["attempt"])
+                    publish_turn(self.hook, record, turn, record["attempt"])
                     continue
                 if "record_type" in record:
                     self.scheduler.control(record)
@@ -269,7 +282,7 @@ class Debugger:
                     input_text = record.get("player_input", "")
                     if index == 0 and finished is not None:
                         turn = finished
-                    elif (settings and settings.call_api and self.channel.process.poll() is None
+                    elif (call_api and self.channel.process.poll() is None
                           and ((enabled and input_text.strip()) or self.scheduler.summary_due(record))):
                         self._api_turn = self.api.pool.submit(self.scheduler.capture, record, enabled=enabled,
                                                               raw_input=input_text, api_client=APIClient(settings))
@@ -282,7 +295,7 @@ class Debugger:
                     turn = {"error": str(exc)}
                 if requested:
                     try:
-                        self.hook.publish_log_reply(record, reply_lines(turn))
+                        publish_turn(self.hook, record, turn)
                     except OSError as exc:
                         turn = {"error": f"游戏日志回传失败：{exc}"}
                 self.turns.append(turn)
@@ -300,14 +313,14 @@ class Debugger:
         if self.api and self._api_turn is None:
             self.api.poll_game(self.hook, self.scheduler)
         code = self.channel.process.poll()
-        if code is None and settings and settings.call_api and self._api_turn is None and self.scheduler.summary_due():
+        if code is None and call_api and self._api_turn is None and self.scheduler.summary_due():
             self._daily_work = self.api.pool.submit(self.scheduler.summarize_days, APIClient(settings))
         if code is not None:
             self.launch_button.configure(text="启动测试游戏")
             self.status.set(f"游戏已停止（{code}） · {len(self.records)} 条记录" if self.ready else
                             f"Hook 未连接。查看 {self.channel.directory / 'stdout.log'}")
         elif self.ready and self._api_turn is None:
-            mode = ("API 回复" if settings and settings.call_api else "固定测试回复") if self.mod_enabled.get() else "Mod 已关闭"
+            mode = ("API 回复" if call_api else "固定测试回复（仅调试器）") if self.mod_enabled.get() else "Mod 已关闭"
             self.status.set(f"Hook 已连接 · {len(self.records)} 次推进 · {mode}")
 
     def select_event(self, _event=None):

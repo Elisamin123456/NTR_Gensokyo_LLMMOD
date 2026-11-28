@@ -16,7 +16,6 @@ var _key: LineEdit
 var _model: OptionButton
 var _test: LineEdit
 var _feedback: Label
-var _mode: CheckButton
 var _pending := ""
 var _syncing := false
 
@@ -62,10 +61,6 @@ func _build_api(content: VBoxContainer) -> void:
 	_model = OptionButton.new()
 	_row(content, "模型", _model)
 	_model.item_selected.connect(func(_index): _request("select"))
-	_mode = CheckButton.new()
-	_mode.text = "调用API"
-	content.add_child(_mode)
-	_mode.toggled.connect(func(_value): _request("mode"))
 	var connect_button := Button.new()
 	connect_button.text = "连接并获取模型"
 	content.add_child(connect_button)
@@ -135,7 +130,7 @@ func _request(operation: String) -> void:
 	var model := "" if _model.selected < 0 else _model.get_item_text(_model.selected)
 	var request := {"operation": operation, "address": _address.text,
 		"api_key": _key.text if operation == "connect" or operation == "test" else "",
-		"model": model, "call_api": _mode.button_pressed, "message": _test.text if operation == "test" else ""}
+		"model": model, "message": _test.text if operation == "test" else ""}
 	_send(request)
 
 func _custom_request(operation: String) -> void:
@@ -202,5 +197,4 @@ func poll() -> void:
 		_model.add_item(model)
 		if model == settings.model:
 			_model.select(_model.item_count - 1)
-	_mode.set_pressed_no_signal(settings.call_api)
 	_syncing = false

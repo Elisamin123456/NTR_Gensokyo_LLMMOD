@@ -42,7 +42,7 @@ class SettingsBridge:
     def finish(self, operation, future):
         result = future.result()
         if operation == "connect":
-            result = replace(result, call_api=self.settings().call_api)
+            result = replace(result, call_api=True)
             result.save(self.path)
             return f"已连接，获取到 {len(result.models)} 个模型。", result
         return result, None
@@ -82,8 +82,6 @@ class SettingsBridge:
             settings = self.settings()
             if operation == "select" and request.get("model") in settings.models:
                 settings = self.update(model=request["model"])
-            if operation == "mode":
-                settings = self.update(call_api=request.get("call_api") is True)
             self._respond(hook, token, "", settings)
         except (OSError, ValueError, KeyError) as exc:
             self._respond(hook, token, str(exc), None)
@@ -93,7 +91,7 @@ class SettingsBridge:
         data = {"message": message}
         if settings is not None:
             data["settings"] = {"address": settings.address, "model": settings.model, "models": settings.models,
-                                "call_api": settings.call_api, "has_key": bool(settings.api_key)}
+                                "has_key": bool(settings.api_key)}
         hook._write_json(f"api_settings_{token}.json", data)
 
 

@@ -126,14 +126,14 @@ class RoleMemoryTests(unittest.TestCase):
                 record.update(event_id=f"run:{index}", sequence=index, player_input="同样的输入", replace_requested=True)
                 for row_index, row in enumerate(record["log_segments"]):
                     row["source_log_id"] = f"run:{index}:{row_index}"
-                scheduler.model = Mock(return_value=compact_json(
-                    {"log_output": [{"dialogue": reply, "action": "点头"}], "system_dispatch": {}}))
-                turn = scheduler.capture(record, enabled=True, raw_input=record["player_input"])
+                api = Mock(reply=Mock(return_value=compact_json(
+                    {"log_output": [{"dialogue": reply, "action": "点头"}], "system_dispatch": {}})))
+                turn = scheduler.capture(record, enabled=True, raw_input=record["player_input"], api_client=api)
                 ack = {"record_type": "reply_applied", "event_id": record["event_id"], "sources": [f"run:{index}:0"]}
                 scheduler.control(ack)
                 timeline.extend((record, ack))
 
-            def model(payload):
+            def model(_event, payload, _recent):
                 memory = scheduler.custom_values(name)["memory"]
                 self.assertNotIn("被替换的那条", memory)
                 self.assertIn("保留我", memory)
@@ -142,8 +142,7 @@ class RoleMemoryTests(unittest.TestCase):
 
             request = {"record_type": "regenerate", "event_id": "run:2", "sequence": 2, "attempt": 1,
                        "sources": ["run:2:0"]}
-            scheduler.model = model
-            scheduler.regenerate(record, turn, request)
+            scheduler.regenerate(record, turn, request, api_client=Mock(reply=model))
             scheduler.control(ack)
             self.assertEqual(scheduler.history_events, ["run:1"])
             ack = {**ack, "attempt": 1}
