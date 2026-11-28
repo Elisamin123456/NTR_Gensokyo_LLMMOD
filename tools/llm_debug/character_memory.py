@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 
 from .api_client import write_json, write_text
+from .background_activity import background_activity
 from .json_protocol import parse_json
 from .model_prompt import describe_event
 from .prompt_interpreter import log_slots
@@ -125,15 +126,17 @@ def remove_reply(journals, event_id, names):
         changed = False
         for entry in journal["entries"]:
             day = str(entry["day"])
-            if entry.get("generated_event_id") == event_id:
+            if event_id in (entry.get("generated_event_id"), entry.get("fallback_event_id")):
                 changed = True
                 edit = edits.get(day)
                 if edit and positions.get(day, 0) < edit["count"]:
-                    original = _event_line(entry, names.get(actor, actor))
+                    name = names.get(actor, actor)
                     paragraphs = edit["text"].split("\n\n")
-                    if original in paragraphs:
-                        paragraphs.remove(original)
-                        edit["text"] = "\n\n".join(paragraphs)
+                    for original in (_event_line(entry, name), _legacy_event_line(entry, name)):
+                        if original in paragraphs:
+                            paragraphs.remove(original)
+                            edit["text"] = "\n\n".join(paragraphs)
+                            break
                     edit["count"] -= 1
                 continue
             positions[day] = positions.get(day, 0) + 1
@@ -143,7 +146,7 @@ def remove_reply(journals, event_id, names):
             yield actor
 
 
-def stage(event, text="", response=None):
+def stage(event, player_input="", response=None):
     user, _, action, day, time, place = describe_event(event, event.event, event.state)
     if day is None:
         return {}
@@ -159,20 +162,29 @@ def stage(event, text="", response=None):
         moves = {"touch": "主动靠近" + user, "kiss": "主动亲吻了" + user}
         rows.extend((who, f'{event.event["event_id"]}:known', moves[arg], "")
                     for kind, arg, who in event.event.get("cues", ()) if kind == "approach" and arg in moves)
-        if event.event["kind"] != "command":
+        if event.event["kind"] not in ("command", "scene_act"):
             action = ""
     for actor, source, movement, dialogue in rows:
         if actor not in HERO_NAMES and actor != "rival":
             continue
-        addressed = bool(response) or actor == event.event.get("target")
+        addressed = bool(response) or (event.event["kind"] in ("command", "scene_act") and actor == event.event.get("target"))
         location = event.event.get("actor_locations", {}).get(actor) or place
         entry = by_actor.setdefault(actor, {"day": int(day), "time": time or "", "place": location or "",
                                            "user": user, "event": action if addressed else "",
-                                           "input": text if addressed else "", "replies": []})
+                                           "input": player_input if addressed else "", "replies": []})
         if response:
             entry["generated_event_id"] = event.event["event_id"]
         entry["replies"].append({"source": source, "action": movement, "dialogue": dialogue})
     return by_actor
+
+
+def stage_background(event, record, catalog):
+    user = event.names.get("pc") or "玩家"
+    for index, (actor, day, time, place, action) in enumerate(background_activity(record, event.names, catalog)):
+        source = f'{event.event["event_id"]}:background:{index}'
+        entry = {"day": int(day), "time": time, "place": place, "user": user, "event": "", "input": "",
+                 "replies": [{"source": source, "action": action, "dialogue": ""}]}
+        yield {actor: entry}, (source,)
 
 
 def _summary_instruction():
@@ -184,12 +196,25 @@ def _summary_instruction():
     return match[1]
 
 
-def _reply(row):
-    action, dialogue = row["action"], row["dialogue"]
-    return "，".join(part for part in (action, dialogue) if part)
-
-
 def _event_line(entry, name):
+    where = entry["time"] + entry["place"]
+    prefix = f"在{where}，" if where else ""
+    user = "玩家" if entry["user"] == "玩家" else f'玩家{entry["user"]}'
+    lines = []
+    if entry["event"]:
+        lines.append(f'{user}对{name}进行了{entry["event"]}')
+    if entry["input"]:
+        lines.append(f'{user}输入：{entry["input"]}')
+    for reply in entry["replies"]:
+        if reply["action"]:
+            viewpoint = "（原作叙述中的“你”指玩家）" if not entry.get("generated_event_id") and "你" in reply["action"] else ""
+            lines.append(f'{name}的动作{viewpoint}：{reply["action"]}')
+        if reply["dialogue"]:
+            lines.append(f'{name}说：{reply["dialogue"]}')
+    return prefix + "\n".join(lines)
+
+
+def _legacy_event_line(entry, name):
     where = entry["time"] + entry["place"]
     prefix = f"在{where}，" if where else ""
     if not entry["event"]:
@@ -198,14 +223,21 @@ def _event_line(entry, name):
     line = f'{prefix}{entry["user"]}对{name}做了{entry["event"]}'
     if entry["input"]:
         line += f'，说了：{entry["input"]}'
-    return line + "\n" + "\n".join("你对用户" + _reply(row) for row in entry["replies"])
+    replies = ["你对用户" + "，".join(part for part in (row["action"], row["dialogue"]) if part)
+               for row in entry["replies"]]
+    return line + "\n" + "\n".join(replies)
+
+
+def _edited_text(edit, entries, name):
+    known = {_legacy_event_line(entry, name): _event_line(entry, name) for entry in entries[:edit["count"]]}
+    return "\n\n".join(known.get(paragraph, paragraph) for paragraph in edit["text"].split("\n\n"))
 
 
 def day_text(journal, name, day):
     entries = [entry for entry in journal["entries"] if entry["day"] == day]
     edit = journal.get("edits", {}).get(str(day), {"text": "", "count": 0})
     return "\n\n".join(part for part in
-                       (edit["text"], *(_event_line(entry, name) for entry in entries[edit["count"]:])) if part)
+                       (_edited_text(edit, entries, name), *(_event_line(entry, name) for entry in entries[edit["count"]:])) if part)
 
 
 def format_journal(journal, name, *, day=None, archive=False):
@@ -214,7 +246,9 @@ def format_journal(journal, name, *, day=None, archive=False):
         days = sorted({entry["day"] for entry in journal["entries"]} | {int(key) for key in journal.get("edits", {})})
         archive_rows = [f"第{value}天：\n" + "\n\n".join(_event_line(entry, name)
                         for entry in journal["entries"] if entry["day"] == value) for value in days]
-        archive_rows.extend(f"第{value}天（手动编辑）：\n{edit['text']}" for value, edit in journal.get("edits", {}).items())
+        archive_rows.extend(f"第{value}天（手动编辑）：\n" + _edited_text(
+            edit, [entry for entry in journal["entries"] if entry["day"] == int(value)], name)
+                            for value, edit in journal.get("edits", {}).items())
     else:
         archive_rows = []
         if day is not None and (text := day_text(journal, name, day)):

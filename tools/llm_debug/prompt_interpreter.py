@@ -8,6 +8,13 @@ from .json_protocol import ProtocolError, parse_json
 QUOTED = re.compile(r"「(?P<body>[^「」\r\n]*)」")
 FORMAT_TAG = re.compile(r"\[/?[a-z_]+(?:=[^\]\r\n]*)?\]")
 HEADING = re.compile(r"―― .+ ――")
+SENTENCE_END = re.compile(r"(?<=[。！？])\s*")
+ACTION_START = re.compile(
+    r"^(?:已经|正在?|刚刚?|主动|忽然|突然|马上|随即|连忙|再度|又|便|就|也|还|一屁股|"
+    r"随意地|静静地|悄悄地|轻轻地|慢慢地|默默地|慌忙|理所当然地)*"
+    r"(?:把|朝|向你|走|坐|站|端|递|拿|抬|低|转|停|拉|伸|推|靠|贴|碰|挡|"
+    r"回来|离开|来到|跑|起身|弯|趴|蹲|挥|招|点头|摇头|说|问|喊)"
+)
 ACTOR_STATS = {
     "pc": ("affection", "mood", "pleasure"),
     "self": ("loneliness", "drunk"),
@@ -20,11 +27,9 @@ class LogSlot:
     source_log_id: str
     speaker_id: str
     name: str
-    has_dialogue: bool
 
-    def format(self, action, dialogue=""):
-        spoken = f"「'{dialogue}'」" if self.has_dialogue else ""
-        return self.name + spoken + action
+    def format(self, action, dialogue):
+        return f"{self.name}「'{dialogue}'」{action}"
 
 
 @dataclass(frozen=True)
@@ -63,20 +68,28 @@ def _speaker_pattern(aliases):
 def _log_message(line, aliases, speaker_pattern, replace_log):
     source_id, original = line["source_log_id"], line["text"]
     edits, evidence = [], []
+    names = sorted(aliases, key=len, reverse=True)
     for raw in original.split("\n"):
         def fixed(kind, text):
             clean = _one_line(FORMAT_TAG.sub("", text))
-            if clean:
-                row = {"kind": kind, "text": clean}
+            last = {}
+            for clause in SENTENCE_END.split(clean) if kind == "narration" else (clean,):
+                if not clause:
+                    continue
+                row = {"kind": kind, "text": clause}
                 if kind == "narration":
-                    for name in sorted(aliases, key=len, reverse=True):
-                        if (clean.startswith(name) and len(aliases[name]) == 1 and
-                                clean[len(name):].lstrip().startswith(
-                                    ("は", "が", "把", "朝", "走", "坐", "站", "端", "递", "拿", "抬", "低", "转", "停", "说"))):
+                    for name in names:
+                        if not clause.startswith(name):
+                            continue
+                        action = clause[len(name):].lstrip()
+                        if len(aliases[name]) == 1 and (action.startswith(("は", "が")) or ACTION_START.match(action)):
                             row["actor_id"] = next(iter(aliases[name]))
-                            row["action"] = clean[len(name):].lstrip().removeprefix("は").removeprefix("が")
-                            break
+                            row["name"] = name
+                            row["action"] = action.removeprefix("は").removeprefix("が").lstrip(" 、，")
+                        break
                 evidence.append(row)
+                last = row
+            return last
 
         plain = FORMAT_TAG.sub("", raw).strip()
         if HEADING.fullmatch(plain):
@@ -102,17 +115,21 @@ def _log_message(line, aliases, speaker_pattern, replace_log):
                     entry = {"kind": "dialogue", "speaker_id": next(iter(ids)) if len(ids) == 1 else "", "name": name,
                              "text": _one_line(FORMAT_TAG.sub("", body))}
                     evidence.append(entry)
-                    if replace_log:
+                    if replace_log and entry["speaker_id"] != "pc":
                         edits.append(entry)
                 else:
-                    fixed("narration", gap)
-                    fixed("quote", quoted[0])
+                    preceding = fixed("narration", gap)
+                    if preceding.get("actor_id") and not quote_depth and body.strip():
+                        evidence.append({"kind": "dialogue", "speaker_id": preceding["actor_id"],
+                                         "name": preceding["name"], "text": _one_line(FORMAT_TAG.sub("", body))})
+                    else:
+                        fixed("quote", quoted[0])
                 cursor = quoted.end()
             fixed("narration", raw[cursor:])
     slots = []
     for number, entry in enumerate(edits, start=1):
         anchor = source_id if len(edits) == 1 else f"{source_id}#{number}"
-        slots.append(LogSlot(anchor, entry["speaker_id"], entry["name"], True))
+        slots.append(LogSlot(anchor, entry["speaker_id"], entry["name"]))
     return LogMessage(source_id, original, tuple(evidence), tuple(slots), line.get("refused") is True)
 
 
@@ -148,16 +165,16 @@ def _state_block(event, stats, participants):
     return state
 
 
-def _event_log(messages, event_id, target, name, has_dialogue=False):
+def _event_log(messages, event_id, target, name):
     if any(message.slots for message in messages):
         return messages
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if any(part["kind"] in {"narration", "quote"} for part in message.evidence):
-            updated = replace(message, slots=(LogSlot(message.source_log_id, target, name, has_dialogue),))
+            updated = replace(message, slots=(LogSlot(message.source_log_id, target, name),))
             return (*messages[:index], updated, *messages[index + 1:])
     source = f"{event_id}:fallback"
-    return (*messages, LogMessage(source, "", (), (LogSlot(source, target, name, has_dialogue),), False))
+    return (*messages, LogMessage(source, "", (), (LogSlot(source, target, name),), False))
 
 
 def _attitude_changes(stats, speakers):
@@ -212,10 +229,9 @@ def interpret_hook(parts, catalog=None, *, replace_log=False):
     messages = tuple(_log_message(line, aliases, speaker_pattern, replace_log)
                      for line in event["log_segments"])
     if replace_log:
-        talk = kind == "command" and header.get("id") in ("talk", "g_talk", "talk_all")
-        messages = _event_log(messages, event["event_id"], target, names_by_id.get(target, ""), talk)
-    observed_speakers = (entry["speaker_id"] for msg in messages for entry in msg.evidence if entry.get("speaker_id"))
-    participants = tuple(dict.fromkeys((*participants, *observed_speakers)))
+        messages = _event_log(messages, event["event_id"], target, names_by_id.get(target, ""))
+    observed_actors = (entry.get("speaker_id") or entry.get("actor_id") for msg in messages for entry in msg.evidence)
+    participants = tuple(dict.fromkeys((*participants, *(actor for actor in observed_actors if actor))))
     evidence = {"event_id": event["event_id"], "kind": kind}
     for label, value in (("action", header.get("id")), ("target", target),
                          ("parent_event_id", event.get("parent_event_id"))):
@@ -255,8 +271,7 @@ def log_slots(event):
 
 def sample_response(event):
     return {"log_output": [
-        {"dialogue": "对话内容", "action": "角色动作"} if slot.has_dialogue else {"action": "角色动作"}
-        for slot in log_slots(event)
+        {"dialogue": "对话内容", "action": "角色动作"} for _ in log_slots(event)
     ], "system_dispatch": {}}
 
 
@@ -271,8 +286,7 @@ def interpret_response(event, raw_response):
         raise ProtocolError("回复条数与本次事件的输出格式不匹配")
     segments = []
     for slot, row in zip(slots, rows):
-        fields = {"dialogue", "action"} if slot.has_dialogue else {"action"}
-        if (not isinstance(row, dict) or set(row) != fields or
+        if (not isinstance(row, dict) or set(row) != {"dialogue", "action"} or
                 any(not isinstance(text, str) or not text.strip() or FORMAT_TAG.search(text)
                     for text in row.values())):
             raise ProtocolError("回复字段或正文与输出格式不匹配")

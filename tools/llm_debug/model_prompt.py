@@ -28,6 +28,11 @@ def _current(value):
     return value[-1] if isinstance(value, list) else value
 
 
+def room_label(room):
+    name = _room_names().get(room, "")
+    return load_labels().get(name, name)
+
+
 def describe_event(event, raw, state):
     action = action_label(raw)
     user = event.names.get("pc") or "玩家"
@@ -36,9 +41,7 @@ def describe_event(event, raw, state):
 
     at = state.get("at", {})
     day, slot, room = (_current(at.get(key)) for key in ("day", "slot", "room"))
-    room_name = _room_names().get(room, "")
-    place = load_labels().get(room_name, room_name)
-    return user, recipient, action, day, SLOTS.get(slot), place
+    return user, recipient, action, day, SLOTS.get(slot), room_label(room)
 
 
 def build_model_prompt(event, blocks):

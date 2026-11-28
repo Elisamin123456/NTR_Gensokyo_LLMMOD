@@ -53,7 +53,7 @@ def output_format(event):
         return "保持原作输出。"
     user = event.names.get("pc") or "玩家"
     template = "\n".join(
-        slot.name + (f"「你对{user}的对话」" if slot.has_dialogue else "") + "你的动作"
+        f"{slot.name}「你对{user}的对话」你的动作"
         for slot in slots
     )
     return "\n".join([*_attitudes(event, slots, user), f"请你以:'{template}'的格式进行输出"])

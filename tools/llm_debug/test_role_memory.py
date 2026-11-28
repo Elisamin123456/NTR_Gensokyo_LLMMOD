@@ -27,6 +27,110 @@ def observed(actor, name, *, day=1):
 
 
 class RoleMemoryTests(unittest.TestCase):
+    def test_native_mushroom_invitation_keeps_the_character_as_speaker(self):
+        with tempfile.TemporaryDirectory() as root:
+            name = "雾雨魔理沙"
+            catalog = {"marisa": {"aliases": [name, "魔理沙"], "profile": {"name": name}}}
+            scheduler = SavePromptScheduler(root, "game", catalog=catalog)
+            notice, _ = observed("marisa", name, day=3)
+            notice["state_before"]["day"] = 3
+            notice["state_after"]["pc"]["name"] = "悠斗"
+            notice["event"] = {"kind": "notice", "id": "", "entity_id": ""}
+            notice["action_parameters"] = {}
+            notice["character_context"] = {"marisa": {"当前位置": "悠斗的房间"}}
+            notice["log_segments"] = [
+                {"source_log_id": "run:1:0", "text": name + "「哦，在这儿」"},
+                {"source_log_id": "run:1:1", "text": name + "「喂，闲着吧？庭院的角落里长了种奇怪的蘑菇。去看看呗」"
+                 + name + "已经拉起了你的胳膊。"},
+                {"source_log_id": "run:1:2", "text": "你说：「这句不属于魔理沙」"},
+            ]
+            original = scheduler.capture(notice)
+            self.assertEqual(json.loads(original.payload)["input"], "")
+            self.assertEqual(scheduler.character_memory.get("marisa")["entries"][0]["input"], "")
+
+            talk, _ = observed("marisa", name, day=3)
+            talk.update(event_id="run:2", sequence=2)
+            talk["state_after"]["pc"]["name"] = "悠斗"
+            talk["log_segments"][0]["source_log_id"] = "run:2:0"
+            player_input = "欸，你怎么一大早带我去找蘑菇了？"
+            turn = scheduler.capture(talk, enabled=True, raw_input=player_input)
+            prompt = json.loads(turn.payload)
+            self.assertEqual(prompt["input"], player_input)
+            self.assertIn(f"{name}说：哦，在这儿", prompt["memory"])
+            self.assertIn(f"{name}说：喂，闲着吧？", prompt["memory"])
+            self.assertIn("已经拉起了你的胳膊。", prompt["memory"])
+            self.assertNotIn("你说：", prompt["memory"])
+            self.assertNotIn("玩家悠斗输入", prompt["memory"])
+            self.assertNotIn("这句不属于魔理沙", prompt["memory"])
+
+    def test_old_edited_snapshot_renders_exact_native_paragraphs_with_speaker_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            name = "雾雨魔理沙"
+            catalog = {"marisa": {"aliases": [name], "profile": {"name": name}}}
+            first = SavePromptScheduler(root, "game", catalog=catalog)
+            native = {"day": 3, "time": "清晨", "place": "房间", "user": "悠斗", "event": "", "input": "",
+                      "replies": [{"source": "run:1:0", "action": "", "dialogue": "来看看蘑菇"}]}
+            first.character_memory.put("marisa", {"entries": [native], "summaries": [],
+                "edits": {"3": {"text": "在清晨房间，你说：来看看蘑菇\n\n手动写下的备注", "count": 1}}})
+            key = "a" * 64
+            first.checkpoint(key)
+            restored = SavePromptScheduler(root, "game", catalog=catalog)
+            restored.restore(key, {"day": 3})
+            memory = restored.custom_values("marisa")["memory"]
+            self.assertIn(f"{name}说：来看看蘑菇", memory)
+            self.assertIn("手动写下的备注", memory)
+            self.assertNotIn("你说：", memory)
+
+    def test_background_memory_tracks_movement_company_and_confirmed_actions_per_actor(self):
+        with tempfile.TemporaryDirectory() as root:
+            names = {"marisa": "雾雨魔理沙", "reimu": "博丽灵梦", "sanae": "东风谷早苗", "sakuya": "十六夜咲夜"}
+            catalog = {actor: {"aliases": [name], "profile": {"name": name}} for actor, name in names.items()}
+            scheduler = SavePromptScheduler(root, "game", catalog=catalog)
+            record = recorded_event("next")
+            record.update(log_segments=[], event={"kind": "next", "id": "early", "entity_id": ""}, action_parameters={})
+            before = {"day": 3, "slot": "evening", "pc": {"room": "room_pc", "name": "悠斗"},
+                      "rival": {"room": "kitchen", "name": "诚"},
+                      "heroines": {"marisa": {"room": "engawa"}, "reimu": {"room": "garden"},
+                                   "sakuya": {"room": "garden"}, "sanae": {"room": "kitchen"}},
+                      "rival_log": ["3日目傍晚：早苗を狙って台所へ"]}
+            after = deepcopy(before)
+            after.update(day=4, slot="early")
+            after["heroines"]["marisa"].update(room="garden", chat_with_slot=["reimu"])
+            after["heroines"]["reimu"]["chat_with_slot"] = ["marisa"]
+            after["rival_log"] += ["3日目傍晚：早苗に手伝う（好感度++）", "3日目傍晚：早苗から謝る"]
+            record.update(state_before=before, state_after=after)
+            turn = scheduler.capture(record)
+            self.assertIsNone(turn.response)
+            self.assertEqual(json.loads(turn.payload)["input"], "")
+            journals = scheduler.character_memory.snapshot()
+            self.assertTrue(all(not entry["input"] for journal in journals.values() for entry in journal["entries"]))
+            memory = scheduler.custom_values("marisa")["memory"]
+            self.assertIn("来到庭院", memory)
+            self.assertIn("博丽灵梦、十六夜咲夜同处", memory)
+            self.assertIn("与博丽灵梦交谈", memory)
+            self.assertIn("与雾雨魔理沙交谈", scheduler.custom_values("reimu")["memory"])
+            self.assertNotIn("交谈", scheduler.custom_values("sakuya")["memory"])
+            sanae = scheduler.character_memory.current("sanae", names["sanae"], 3)
+            self.assertIn("得到了诚的帮助", sanae)
+            self.assertIn("向诚道歉", sanae)
+            self.assertIn("收到了东风谷早苗的道歉", scheduler.character_memory.current("rival", "诚", 3))
+            self.assertIn("第3天", sanae)
+            self.assertNotIn("好感度", sanae)
+            scheduler.capture({**record, "event_id": "run:2", "sequence": 2, "state_before": after})
+            self.assertEqual(scheduler.character_memory.snapshot(), journals)
+            hook = EventHookReader(Path(root))
+            scheduler.bind(hook)
+            key = "b" * 64
+            tail = deepcopy(after)
+            tail["heroines"]["marisa"]["room"] = "kitchen"
+            timeline = (record, {"record_type": "checkpoint", "key": key},
+                        {**record, "event_id": "run:3", "sequence": 3, "state_before": after, "state_after": tail})
+            (hook.directory / "events.jsonl").write_text(
+                "".join(compact_json(row) + "\n" for row in timeline), encoding="utf-8")
+            restored = SavePromptScheduler(root, "game", catalog=catalog)
+            restored.restore(key, {"day": 4})
+            self.assertEqual(restored.character_memory.snapshot(), journals)
+
     def test_heroine_and_rival_have_their_authored_templates_and_native_fields(self):
         for actor in ("reimu", "marisa", "sanae", "sakuya"):
             with self.subTest(actor=actor):
@@ -161,3 +265,48 @@ class RoleMemoryTests(unittest.TestCase):
             restored.restore(key, {"day": 1})
             self.assertEqual(restored.history, scheduler.history)
             self.assertEqual(restored.custom_values(name)["memory"], scheduler.custom_values(name)["memory"])
+
+    def test_failed_turn_retries_keep_one_memory_and_recover_from_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog = {"sakuya": {"aliases": ["咲夜"], "profile": {"name": "咲夜"}}}
+            scheduler = SavePromptScheduler(root, "game", catalog=catalog)
+            scheduler.bind(EventHookReader(root))
+            record, _ = observed("sakuya", "咲夜")
+            record.update(event_id="run:1", sequence=1, player_input="本轮玩家输入", replace_requested=True)
+            source = record["log_segments"][0]["source_log_id"]
+            unavailable = Mock(reply=Mock(side_effect=ValueError("连接失败")))
+            first = scheduler.capture(record, enabled=True, raw_input=record["player_input"], api_client=unavailable)
+            ack = {"record_type": "reply_applied", "event_id": "run:1", "attempt": 0, "sources": []}
+            scheduler.control(ack)
+            baseline = scheduler.character_memory.get("sakuya")["entries"]
+            fallback = [entry for entry in baseline if entry.get("fallback_event_id") == "run:1"]
+            self.assertEqual(len(fallback), 1)
+            self.assertEqual(fallback[0]["replies"][0]["dialogue"], "原作对白")
+
+            request = {"record_type": "regenerate", "event_id": "run:1", "sequence": 1, "attempt": 1}
+            failed_again = scheduler.regenerate(record, first, request, api_client=unavailable)
+            second_ack = {**ack, "attempt": 1}
+            scheduler.control(second_ack)
+            self.assertEqual(scheduler.character_memory.get("sakuya")["entries"], baseline)
+            self.assertEqual(failed_again.payload, first.payload)
+
+            retry = {**request, "attempt": 2}
+            reply = Mock(reply=Mock(return_value=compact_json(
+                {"log_output": [{"dialogue": "已恢复的回复", "action": "点头"}], "system_dispatch": {}})))
+            recovered = scheduler.regenerate(record, failed_again, retry, api_client=reply)
+            self.assertEqual(recovered.payload, first.payload)
+            applied = {**ack, "attempt": 2, "sources": [source]}
+            scheduler.control(applied)
+            journal = scheduler.character_memory.get("sakuya")
+            self.assertEqual([entry["input"] for entry in journal["entries"] if entry["input"]], ["本轮玩家输入"])
+            self.assertIn("已恢复的回复", scheduler.custom_values("sakuya")["memory"])
+            self.assertNotIn("原作对白", scheduler.custom_values("sakuya")["memory"])
+
+            key = "4" * 64
+            timeline = [record, ack, request, second_ack, retry, applied, {"record_type": "checkpoint", "key": key}]
+            (root / "events.jsonl").write_text("".join(compact_json(row) + "\n" for row in timeline), encoding="utf-8")
+            restored = SavePromptScheduler(root, "game", catalog=catalog)
+            restored.restore(key, {"day": 1})
+            self.assertEqual(restored.history, scheduler.history)
+            self.assertEqual(restored.character_memory.get("sakuya"), journal)

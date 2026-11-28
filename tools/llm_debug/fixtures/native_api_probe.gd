@@ -149,6 +149,33 @@ func _run() -> void:
 		quit(1)
 		return
 	print("API_HTTP_ERROR_VERIFIED")
+	while not FileAccess.file_exists(bridge.path_join("probe_retry_failure")):
+		await process_frame
+	var failed_state: Dictionary = gs.get("state").call("to_dict").duplicate(true)
+	var failed_log: Array = gs.get("log").duplicate()
+	for expected in ["API 回复的行数与当前日志不符", ""]:
+		if retry.disabled:
+			push_error("Failed turn is unavailable for retry")
+			quit(1)
+			return
+		retry.pressed.emit()
+		var waiting: Dictionary = retry_view.snapshot()
+		if waiting.pending != 1 or not waiting.reply_error.is_empty() or not "远程角色对白4" in waiting.text.replace("\u2060", ""):
+			push_error("Retry cleared the previous successful turn instead of the failed one")
+			quit(1)
+			return
+		while retry_view.snapshot().pending > 0:
+			await process_frame
+		var result: Dictionary = retry_view.snapshot()
+		var displayed: String = result.text.replace("\u2060", "")
+		if ((not expected.is_empty() and not expected in result.reply_error)
+				or (expected.is_empty() and (not result.reply_error.is_empty() or not "远程角色对白7" in displayed))
+				or not "远程角色对白4" in displayed or gs.get("state").call("to_dict") != failed_state
+				or gs.get("log") != failed_log):
+			push_error("Retry did not stay on the failed event: " + displayed)
+			quit(1)
+			return
+	print("API_FAILED_TURN_RETRY_VERIFIED")
 	while not FileAccess.file_exists(bridge.path_join("probe_mock")):
 		await process_frame
 	bar.emit_signal("command_pressed", command)

@@ -1,4 +1,5 @@
 """One window for the V2 event stream and offline prompt inspection."""
+from dataclasses import replace
 import json
 import tkinter as tk
 from tkinter import ttk
@@ -243,10 +244,11 @@ class Debugger:
                     turn = {"error": "该回复已无法重新生成"}
                     if position is not None:
                         original, previous = self.records[position], self.turns[position]
-                        valid = (not isinstance(previous, dict) and previous.response is not None
+                        previous_result = previous if isinstance(previous, dict) else previous.result
+                        valid = (original.get("replace_requested") and original.get("player_input", "").strip()
                                  and original["sequence"] == record["sequence"]
                                  and int(original["state_after"].get("day", 0)) > self.scheduler.closed_through
-                                 and record["attempt"] == previous.result.get("attempt", 0) + 1)
+                                 and record["attempt"] == previous_result.get("attempt", 0) + 1)
                         if valid:
                             enabled = self.mod_enabled.get() and self.channel.process.poll() is None
                             try:
@@ -262,6 +264,10 @@ class Debugger:
                                     turn = self.scheduler.regenerate(original, previous, record, enabled=enabled)
                             except (OSError, ValueError) as exc:
                                 turn = {"error": str(exc)}
+                            if isinstance(turn, dict):
+                                turn = {**turn, "attempt": record["attempt"]}
+                                if not isinstance(previous, dict):
+                                    turn = replace(previous, response=None, result=turn)
                             self.turns[position] = turn
                             if selected == (position,):
                                 self.select_event()

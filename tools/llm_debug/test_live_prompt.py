@@ -136,8 +136,8 @@ class LivePromptTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0]["input"], "asd")
             self.assertEqual(calls[0]["event"], "当前事件：玩家对Ada进行混入药物")
-            self.assertTrue(calls[0]["output_format"].endswith("\n请你以:'Ada你的动作'的格式进行输出"))
-            self.assertEqual(turn.result["rendered_log"][0]["text"], "Ada角色动作")
+            self.assertTrue(calls[0]["output_format"].endswith("\n请你以:'Ada「你对玩家的对话」你的动作'的格式进行输出"))
+            self.assertEqual(turn.result["rendered_log"][0]["text"], "Ada「'对话内容'」角色动作")
             self.assertEqual(turn.result["rendered_log"][1]["text"], FEEDBACK)
             self.assertEqual(scheduler.read_blocks()["state"]["at"]["ap"], [5, 4])
             for enabled, input_text in ((True, " "), (False, "本轮关闭 Mod")):
@@ -171,10 +171,10 @@ class LivePromptTests(unittest.TestCase):
             record["cues"] = []
             turn = scheduler.capture(record, enabled=True, raw_input="继续")
             prompt = json.loads(turn.payload)
-            self.assertEqual(prompt["output_format"], "请你以:'你的动作'的格式进行输出")
+            self.assertEqual(prompt["output_format"], "请你以:'「你对玩家的对话」你的动作'的格式进行输出")
             self.assertEqual(prompt["event"], "当前事件：玩家进行推进时间")
             self.assertEqual(turn.result["rendered_log"],
-                             [{"source_log_id": "run:1:fallback", "text": "角色动作"}])
+                             [{"source_log_id": "run:1:fallback", "text": "「'对话内容'」角色动作"}])
             self.assertEqual(record["log_segments"], [])
 
     def test_checkpoint_is_immutable_and_only_confirmed_conversations_survive(self):

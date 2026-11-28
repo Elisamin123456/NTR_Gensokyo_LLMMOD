@@ -96,7 +96,7 @@ def _verify(profile, root, endpoint, calls):
         assert prompt["system"].startswith("请你扮演") and prompt["character"].startswith("请你扮演以下角色：")
         assert "修罗场反应：" in prompt["character"] and "当前位置：" in prompt["character"]
         assert set(record["character_context"]["rival"]) == {"真命", "目标", "所托之事", "性欲", "强度", "性格"}
-        assert prompt["memory"] == "" and prompt["injected_prompt_mod"] == ""
+        assert "log hook test" not in prompt["memory"] and prompt["injected_prompt_mod"] == ""
         assert prompt["input"] == record["player_input"] and prompt["event"].startswith("当前事件：")
         assert "log hook test" not in prompt["event"] and "\n" not in prompt["event"]
         assert prompt["state"] and all("：" in line for line in prompt["state"].splitlines())
@@ -162,7 +162,22 @@ def _verify(profile, root, endpoint, calls):
         terminal_log = FORMAT_TAG.sub("", late["log_segments"][0]["text"])
         assert terminal_log in fallback["log_view"]["text"].replace("\u2060", "")
         assert "等待回复超时" in fallback["log_view"]["reply_error"]
-        turn_for(late)
+        timed_out = turn_for(late)
+        assert fallback["log_view"]["regenerate_available"]
+        (hook.directory / "probe_timeout_retry").touch()
+
+        def retry_applied(record, attempt):
+            debugger.read_session()
+            return next((item for item in hook.read_timeline()[0]
+                         if item.get("record_type") == "reply_applied" and item["event_id"] == record["event_id"]
+                         and item["attempt"] == attempt and item["sources"]), None)
+
+        wait_for(lambda: retry_applied(late, 1), timeout=7)
+        retry = snapshot()
+        assert not retry["log_view"]["reply_error"] and retry["state"] == fallback["state"]
+        assert retry["original_log"] == fallback["original_log"]
+        assert json.loads(calls[-1][2]["messages"][-1]["content"])["input"] == "timeout test"
+        assert calls[-1][2]["messages"][-1]["content"] == timed_out.payload
 
         def verify_input(trigger, action, text, after):
             (hook.directory / trigger).touch()
@@ -193,8 +208,9 @@ def _verify(profile, root, endpoint, calls):
 
         mix, mixed, mixed_modules, _ = verify_input("probe_mix", "mix", "mix input", late["sequence"])
         assert mix["log_segments"] and "\n" not in mixed_modules["event"]
-        assert "「" not in mixed_modules["output_format"]
-        assert mixed.response["log_output"] == [{"action": "验收动作"}]
+        assert "「" in mixed_modules["output_format"]
+        assert len(mixed.response["log_output"]) == 1
+        assert mixed.response["log_output"][0]["dialogue"].startswith("远程角色对白")
         assert any(row["text"].endswith("验收动作") for row in mixed.result["rendered_log"])
         def unchanged(trigger, kind, after):
             (hook.directory / trigger).touch()
@@ -213,15 +229,81 @@ def _verify(profile, root, endpoint, calls):
         notice = unchanged("probe_notice", "notice", empty["sequence"])
         assert notice["event"]["kind"] == "notice"
         assert notice["state_before"] == notice["state_after"]
-        assert any("这是只记入原作角色记忆的对白。" in json.dumps(journal, ensure_ascii=False)
-                   for journal in debugger.scheduler.character_memory.snapshot().values())
+        native_entries = [entry for journal in debugger.scheduler.character_memory.snapshot().values()
+                          for entry in journal["entries"] if any(row["dialogue"] == "这是只记入原作角色记忆的对白。"
+                                                               for row in entry["replies"])]
+        assert len(native_entries) == 1 and not native_entries[0]["input"]
+        assert any(row["action"] == "已经拉起了你的胳膊。" for row in native_entries[0]["replies"])
         dining, dining_turn, dining_prompt, _ = verify_input("probe_dining", "g_talk", "dining input", notice["sequence"])
         assert dining["state_before"]["pc"]["room"] == "dining"
         assert dining["log_segments"] and not any("「" in row["text"] for row in dining["log_segments"])
         assert "的对话」" in dining_prompt["output_format"]
         assert dining_turn.response["log_output"][0]["action"] == "验收动作"
         assert dining_turn.response["log_output"][0]["dialogue"].startswith("远程角色对白")
+        (hook.directory / "probe_background").touch()
+        background = wait_for(lambda: next((row for row in hook.read_records()[0]
+            if row["sequence"] > dining["sequence"] and "reimu" in
+            row["state_after"]["heroines"]["marisa"].get("chat_with_slot", [])), None), timeout=5)
+        assert not background.get("player_input") and not background.get("replace_requested")
+        assert turn_for(background).response is None
+        for actor, that_peer in (("marisa", "reimu"), ("reimu", "marisa")):
+            peer = debugger.scheduler.catalog[that_peer]["profile"]["name"]
+            entries = debugger.scheduler.character_memory.get(actor)["entries"]
+            assert any(not entry["input"] and any(
+                row["source"].startswith(background["event_id"] + ":background:")
+                and row["action"] == f"与{peer}交谈。" for row in entry["replies"]) for entry in entries)
+
+        (hook.directory / "probe_scene").touch()
+        scene_action = wait_for(lambda: next((row for row in hook.read_records()[0] if
+            row["event"]["kind"] == "scene_act" and row.get("player_input") == "scene input test"), None), timeout=7)
+        assert scene_action["event"]["entity_id"] == "marisa" and scene_action["log_surface"] == "scene"
+        assert scene_action["state_after"]["scene"]["actions"] == scene_action["state_before"]["scene"]["actions"] + 1
+        scene_waiting = snapshot()["log_view"]
+        assert scene_waiting["scene_input"] and scene_waiting["scene_text"] == "…" and scene_waiting["pending"] == 1
+        scene_turn = turn_for(scene_action)
+        scene_prompt = json.loads(scene_turn.payload)
+        assert scene_prompt["input"] == "scene input test" and "魔理沙" in scene_prompt["event"]
+        assert "的对话」你的动作" in scene_prompt["output_format"]
+        assert scene_turn.response is None and "HTTP 503" in scene_turn.result["error"]
+        failed_scene = wait_for(lambda: (view if "HTTP 503" in (view := snapshot())["log_view"]["reply_error"]
+                                        else None), timeout=5)
+        assert failed_scene["log_view"]["regenerate_available"] and not failed_scene["log_view"]["scene_text"]
+        (hook.directory / "probe_scene_retry").touch()
+
+        def scene_applied(attempt):
+            debugger.read_session()
+            accepted = [entry for entry in debugger.scheduler.character_memory.get("marisa")["entries"]
+                        if entry.get("generated_event_id") == scene_action["event_id"]]
+            view = snapshot()
+            matches = [turn for turn in debugger.turns if not isinstance(turn, dict)
+                       and turn.result["event_id"] == scene_action["event_id"] and turn.result.get("attempt", 0) == attempt]
+            if len(accepted) == 1 and matches and view["log_view"]["pending"] == 0:
+                return view, matches[0], accepted[0]
+            return None
+
+        shown, retried_scene, memory = wait_for(lambda: scene_applied(1), timeout=7)
+        scene_text = shown["log_view"]["scene_text"].replace("\u2060", "")
+        assert "远程角色对白" in scene_text and "验收动作" in scene_text
+        assert memory["input"] == "scene input test" and memory["replies"][0]["dialogue"].startswith("远程角色对白")
+        assert shown["state"] == scene_action["state_after"]
+        assert retried_scene.payload == scene_turn.payload and shown["original_log"] == failed_scene["original_log"]
+        (hook.directory / "probe_scene_regenerate").touch()
+        regenerated, regenerated_turn, updated_memory = wait_for(lambda: scene_applied(2), timeout=7)
+        assert regenerated["log_view"]["scene_text"] != shown["log_view"]["scene_text"]
+        assert regenerated_turn.payload == scene_turn.payload and updated_memory["input"] == memory["input"]
+        assert regenerated["state"] == shown["state"] and regenerated["original_log"] == shown["original_log"]
+        assert updated_memory["replies"][0]["dialogue"] != memory["replies"][0]["dialogue"]
+        prior_calls = len(calls)
+        (hook.directory / "probe_scene_blank").touch()
+        blank_scene = wait_for(lambda: next((row for row in hook.read_records()[0] if
+            row["sequence"] > scene_action["sequence"] and row["event"]["kind"] == "scene_act"), None), timeout=6)
+        assert blank_scene["state_after"]["scene"]["actions"] == scene_action["state_after"]["scene"]["actions"] + 1
+        assert not blank_scene.get("replace_requested") and turn_for(blank_scene).response is None and len(calls) == prior_calls
+        assert snapshot()["log_view"]["scene_text"] == ""
+        (hook.directory / "probe_scene_close").touch()
+        wait_for(lambda: not snapshot()["log_view"]["scene_input"], timeout=4)
         if not debugger.allow_mock:
+            connected = debugger.api.settings()
             APISettings().save(debugger.api.path)
             previous_calls = len(calls)
             (hook.directory / "probe_no_api").touch()
@@ -233,14 +315,26 @@ def _verify(profile, root, endpoint, calls):
             assert "连接并选择模型" in error["reply_error"]
             assert "对话内容" not in error["text"] and "角色动作" not in error["text"]
             assert "连接并选择模型" not in error["text"] and len(calls) == previous_calls
+            connected.save(debugger.api.path)
+            native_before = snapshot()
+            (hook.directory / "probe_no_api_retry").touch()
+            accepted = wait_for(lambda: retry_applied(no_api, 1), timeout=7)
+            assert accepted["sources"] == [no_api["event_id"] + ":fallback"]
+            assert len(calls) == previous_calls + 1 and calls[-1][2]["messages"][-1]["content"] == failed.payload
+            native_after = snapshot()
+            assert not native_after["log_view"]["reply_error"] and native_after["state"] == native_before["state"]
+            assert native_after["original_log"] == native_before["original_log"]
         output = channel.read_stdout()
         assert "ERROR:" not in output, output
         return {"native_command": "talk", "ap_spent": 1, "input_below_command_bar": True,
                 "native_log_held": True, "native_dialogue_and_action_template": True, "disable_restored_log": True,
                 "empty_input_preview_and_original_log": True, "wrong_event_rejected_and_timeout_restores_log": True,
-                "native_action_only_template": True, "native_next_preserves_output": True,
+                "timed_out_turn_and_failed_scene_retry_same_event": True,
+                "narration_uses_dialogue_and_action": True, "native_next_preserves_output": True,
                 "silent_event_uses_display_only_slot": True, "debugger_prompt_panel_verified": True,
                 "native_notice_in_character_memory": True, "multiline_focus_enter_and_exe": True,
+                "same_frame_native_action_and_offscreen_chat_in_memory": True,
+                "scene_composer_log_memory_regenerate_and_blank_input": True,
                 "missing_api_shows_game_error": not debugger.allow_mock,
                 "dining_talk_without_native_dialogue": True, "native_attitude_changes_in_prompt": True,
                 "normal_debugger_startup": True, "native_new_game_from_title": not profile.native_autoplay,

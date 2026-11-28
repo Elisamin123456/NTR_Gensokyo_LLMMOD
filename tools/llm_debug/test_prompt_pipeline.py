@@ -1,4 +1,4 @@
-"""Check the requested wire format and the two log templates."""
+"""Check the requested wire format and the dialogue-and-action log template."""
 import json
 import unittest
 
@@ -66,15 +66,15 @@ class PromptPipelineTests(unittest.TestCase):
             record["log_segments"][1],
         ])
 
-    def test_action_only_uses_the_original_target_name(self):
+    def test_narration_uses_dialogue_and_action_with_the_original_target_name(self):
         record = recorded_event()
         record["event"]["id"] = "mix"
         record["log_segments"][0]["text"] = "没有回话。"
         event = interpret_hook(split_event(record), CATALOG, replace_log=True)
         response = sample_response(event)
-        self.assertEqual(response["log_output"], [{"action": "角色动作"}])
+        self.assertEqual(response["log_output"], [{"dialogue": "对话内容", "action": "角色动作"}])
         self.assertEqual(interpret_response(event, compact_json(response))["rendered_log"][0]["text"],
-                         "Ada角色动作")
+                         "Ada「'对话内容'」角色动作")
 
     def test_two_speakers_in_one_message_keep_their_order(self):
         record = recorded_event()

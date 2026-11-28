@@ -7,7 +7,7 @@ import re
 import tempfile
 
 from .event_hook import EventHookReader, split_event
-from .character_memory import CharacterMemory, accept, remove_reply, stage
+from .character_memory import CharacterMemory, accept, remove_reply, stage, stage_background
 from .custom_prompt import EMPTY as EMPTY_CUSTOM, CustomPrompt
 from .json_protocol import parse_json
 from .prompt_debug import load_character_catalog
@@ -179,14 +179,17 @@ class SavePromptScheduler:
                 blocks = {**prior, "memory_events": _memory_events(prior),
                           "character_memory": prior.get("character_memory", {})}
                 observed.clear()
-            elif kind == "regenerate" and record["event_id"] in blocks["memory_events"]:
+            elif kind == "regenerate" and record["event_id"] in observed:
                 event_id = record["event_id"]
+                if record["attempt"] != observed[event_id][0] + 1:
+                    continue
                 _remove_history(blocks["memory"], blocks["memory_events"], event_id)
                 list(remove_reply(blocks["character_memory"], event_id, self._character_names()))
-                observed[event_id] = record["attempt"]
-            elif kind == "reply_applied" and observed.get(record["event_id"]) == record.get("attempt", 0):
+                observed[event_id] = (record["attempt"], False)
+            elif kind == "reply_applied" and observed.get(record["event_id"]) == (record.get("attempt", 0), False):
                 event_id = record["event_id"]
-                attempt = observed.pop(event_id)
+                attempt = record.get("attempt", 0)
+                observed[event_id] = (attempt, True)
                 try:
                     staged = _read(_turn_file(directory, event_id, attempt))
                     row = _accepted(staged, record["sources"])
@@ -199,9 +202,11 @@ class SavePromptScheduler:
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
             elif not kind:
-                observed[record["event_id"]] = 0
+                observed[record["event_id"]] = (0, False)
                 event = interpret_hook(split_event(record), self.catalog,
                                        replace_log=bool(record.get("player_input", "").strip()))
+                for staged, sources in stage_background(event, record, self.catalog):
+                    list(accept(blocks["character_memory"], staged, sources))
                 generated = hook_blocks(event, record.get("player_input", ""))
                 blocks.update({name: {**generated[name], "event_id": record["event_id"]} for name in HOOK_BLOCKS})
                 if not record.get("replace_requested"):
@@ -318,23 +323,31 @@ class SavePromptScheduler:
         profiles = role_blocks(event, record)
         for name, text in profiles.items():
             _replace_text(self.blocks_dir / f"{name}.json", compact_json(text))
+        for staged, sources in stage_background(event, record, self.catalog):
+            self.character_memory.append(staged, sources)
         summary_error = self.summarize_days(api_client) if api_client else ""
-        blocks = self.read_blocks()
-        blocks["memory"] = self.character_memory.prompt(event)
-        decorations = self.custom_prompt.around(event)
-        for name, text in decorations.items():
-            _replace_text(self.blocks_dir / f"{name}.json", compact_json(text))
-        blocks.update(decorations)
+        blocks = self._prompt_blocks(event, generated, profiles)
+        for name in ("pre_input", "post_input"):
+            _replace_text(self.blocks_dir / f"{name}.json", compact_json(blocks[name]))
         payload = build_model_prompt(event, blocks)
         return self._complete(record, parts, event, payload, raw_input.strip(), active, api_client,
                               summary_error=summary_error)
 
+    def _prompt_blocks(self, event, generated, profiles):
+        return {**self.read_blocks(), **generated, **profiles, "memory": self.character_memory.prompt(event),
+                **self.custom_prompt.around(event)}
+
     def regenerate(self, record, previous, request, *, enabled=True, api_client=None):
         self.discard_reply(request["event_id"])
-        parts = previous.parts
+        parts = split_event(record) if isinstance(previous, dict) else previous.parts
         event = interpret_hook(parts, self.catalog, replace_log=True)
-        return self._complete(record, parts, event, previous.payload, record["player_input"].strip(), enabled,
-                              api_client, attempt=request["attempt"], replaced=request["sources"])
+        text = record["player_input"].strip()
+        if isinstance(previous, dict):
+            blocks = self._prompt_blocks(event, hook_blocks(event, text), role_blocks(event, record))
+            payload = build_model_prompt(event, blocks)
+        else:
+            payload = previous.payload
+        return self._complete(record, parts, event, payload, text, enabled, api_client, attempt=request["attempt"])
 
     def discard_reply(self, event_id):
         _remove_history(self.history, self.history_events, event_id)
@@ -342,7 +355,7 @@ class SavePromptScheduler:
         _replace_text(self.blocks_dir / "memory.json", compact_json(self.history))
 
     def _complete(self, record, parts, event, payload, text, active, api_client, *,
-                  summary_error="", attempt=0, replaced=()):
+                  summary_error="", attempt=0):
         _replace_text(self.session_dir / "latest_prompt.json", payload)
         event_id = event.event["event_id"]
         response = None
@@ -365,10 +378,9 @@ class SavePromptScheduler:
         else:
             segments = []
         native = stage(event, text)
-        if attempt:
-            for entry in native.values():
-                entry["replies"] = [row for row in entry["replies"] if row["source"] in replaced]
         if record.get("replace_requested") or segments:
+            for entry in native.values():
+                entry["fallback_event_id"] = event_id
             self.pending[event_id] = {"玩家说": text, "day": int(record["state_after"].get("day", self.day)),
                                      "attempt": attempt, "角色记忆": stage(event, text, response) if segments else {},
                                      "原作角色记忆": native,

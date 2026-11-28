@@ -124,7 +124,7 @@ class APIClient:
         messages = [*recent, {"role": "user", "content": payload}]
         slots = log_slots(event)
         fields = {"action": {"type": "string", "description": "你在日志中呈现的动作。"},
-                  "dialogue": {"type": "string", "description": "你说的话。该行只写动作时留空。"}}
+                  "dialogue": {"type": "string", "description": "你对玩家说的话。"}}
         row_schema = {"type": "object", "properties": fields, "required": list(fields),
                       "additionalProperties": False}
         schema = {"type": "object", "properties": {"log_output": {"type": "array", "items": row_schema}},
@@ -143,8 +143,7 @@ class APIClient:
             rows = _plain_rows(content, slots)
         if not isinstance(rows, list) or len(rows) != len(slots) or any(not isinstance(row, dict) for row in rows):
             raise APIError("API 回复的行数与当前日志不符")
-        rows = [{key: row.get(key) for key in (("dialogue", "action") if slot.has_dialogue else ("action",))}
-                for slot, row in zip(slots, rows)]
+        rows = [{key: row.get(key) for key in ("dialogue", "action")} for row in rows]
         return compact_json({"log_output": rows, "system_dispatch": {}})
 
     def summarize_day(self, day, memory, instruction):
@@ -174,11 +173,8 @@ def _plain_rows(text, slots):
     rows = []
     for slot, line in zip(slots, lines):
         body = line.removeprefix(slot.name).strip()
-        if slot.has_dialogue:
-            match = re.fullmatch(r"「(.+?)」(.+)", body)
-            if not match:
-                raise APIError("API 回复缺少对应的对白和动作")
-            rows.append({"dialogue": match[1].strip("'"), "action": match[2].strip()})
-        else:
-            rows.append({"action": body})
+        match = re.fullmatch(r"「(.+?)」(.+)", body)
+        if not match:
+            raise APIError("API 回复缺少对应的对白和动作")
+        rows.append({"dialogue": match[1].strip("'"), "action": match[2].strip()})
     return rows

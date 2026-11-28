@@ -22,6 +22,9 @@ var _api_settings: APISettingsHook
 var _native_commands: Array[Callable] = []
 var _pending_command := {}
 var _pending_target := ""
+var _scene_ui: Control
+var _pending_scene: Dictionary = {}
+var _scene_action: Dictionary = {}
 var _submitted_input := ""
 var _executing := false
 
@@ -62,6 +65,7 @@ func _ready() -> void:
 	_gs.connect("cue", _on_cue)
 	_gs.connect("game_over", _on_game_over)
 	get_tree().root.child_entered_tree.connect(_on_root_child)
+	get_tree().node_added.connect(_on_scene_node_added)
 	_attach_main.call_deferred()
 	_publish_ready.call_deferred(_previous)
 	var fixture := OS.get_environment("LLM_MOD_VERIFY_LOG")
@@ -125,6 +129,7 @@ func _attach_main() -> void:
 	var command_bar: Object = scene.get("command_bar")
 	_native_commands.clear()
 	_pending_command.clear()
+	_pending_scene.clear()
 	if command_bar != null:
 		for connection in command_bar.get_signal_connection_list("command_pressed"):
 			if connection.callable.get_object() == scene:
@@ -134,6 +139,58 @@ func _attach_main() -> void:
 		var overlay: Object = scene.get("log_overlay")
 		if overlay != null:
 			_view.attach(overlay, command_bar, _submit_command, _regenerate_reply)
+			_scene_ui = scene.get("sex_scene")
+			if is_instance_valid(_scene_ui):
+				_view.attach_scene(_scene_ui)
+				for button in _scene_ui.find_children("*", "Button", true, false):
+					_wrap_scene_button(button)
+
+func _on_scene_node_added(node: Node) -> void:
+	if node is Button and is_instance_valid(_scene_ui) and _scene_ui.is_ancestor_of(node):
+		_wrap_scene_button.call_deferred(node)
+
+func _wrap_scene_button(button: Button) -> void:
+	if not is_instance_valid(button) or not button.has_meta("id") or button.has_meta("llm_scene_button"):
+		return
+	var actions: Node = _scene_ui.get("_buttons")
+	var prompts: Node = _scene_ui.get("_prompt_buttons")
+	if not actions.is_ancestor_of(button) and not prompts.is_ancestor_of(button):
+		return
+	var callbacks: Array[Callable] = []
+	for connection in button.get_signal_connection_list("pressed"):
+		callbacks.append(connection.callable)
+	if callbacks.is_empty():
+		return
+	for callback in callbacks:
+		button.disconnect("pressed", callback)
+	button.set_meta("llm_scene_button", true)
+	button.pressed.connect(_on_scene_pressed.bind(button, callbacks))
+
+func _on_scene_pressed(button: Button, callbacks: Array[Callable]) -> void:
+	var state: Object = _gs.get("state")
+	var scene: Dictionary = state.get("scene")
+	var choice := {"id": str(button.get_meta("id")), "label": str(button.text), "target": str(scene.get("id", ""))}
+	if _view.enabled and _view.scene_active():
+		_pending_command.clear()
+		_pending_scene = {"button": button, "callbacks": callbacks, "choice": choice}
+		_view.arm()
+	else:
+		_execute_scene_action(choice, callbacks, "")
+
+func _execute_scene_action(choice: Dictionary, callbacks: Array[Callable], text: String) -> void:
+	_view.start_scene_action()
+	_scene_action = choice
+	_submitted_input = text
+	_executing = true
+	for callback in callbacks:
+		callback.call()
+	_executing = false
+	if not _scene_action.is_empty() and not _submitted_input.is_empty():
+		_queue_record(_scene_event(), [], _snapshot())
+	_scene_action = {}
+
+func _scene_event() -> Dictionary:
+	return {"kind": "scene_act", "id": _scene_action.id, "entity_id": _scene_action.target}
 
 func _regenerate_reply(request: Dictionary) -> void:
 	if not _records.is_empty():
@@ -141,6 +198,7 @@ func _regenerate_reply(request: Dictionary) -> void:
 	_append_control([request])
 
 func _on_command_pressed(command: Dictionary) -> void:
+	_pending_scene.clear()
 	var target := str(_main.get("target"))
 	if _view.enabled and is_instance_valid(_view.entry):
 		_pending_command = command.duplicate(true)
@@ -150,6 +208,16 @@ func _on_command_pressed(command: Dictionary) -> void:
 		_execute_command(command, target, "")
 
 func _submit_command(text: String) -> void:
+	if not _pending_scene.is_empty():
+		var chosen := _pending_scene
+		_pending_scene = {}
+		_view.disarm()
+		var button = chosen.button
+		var scene: Dictionary = _gs.get("state").get("scene")
+		if (is_instance_valid(button) and button.is_visible_in_tree() and not button.disabled
+				and _view.scene_active() and str(scene.get("id", "")) == chosen.choice.target):
+			_execute_scene_action(chosen.choice, chosen.callbacks, text)
+		return
 	if _pending_command.is_empty():
 		return
 	var command := _pending_command
@@ -200,6 +268,7 @@ func _on_state_changed() -> void:
 		_previous = after
 		_messages = []
 		_pending_command.clear()
+		_pending_scene.clear()
 		_view.disarm()
 		_records.append({"record_type": "restore", "state": after,
 			"candidates": _saves.candidates(after, _gs.get("log"))})
@@ -207,8 +276,9 @@ func _on_state_changed() -> void:
 		return
 	if after == _previous and cues.is_empty():
 		return
-	if not _executing and not _pending_command.is_empty():
+	if not _executing and (not _pending_command.is_empty() or not _pending_scene.is_empty()):
 		_pending_command.clear()
+		_pending_scene.clear()
 		_view.disarm()
 	var event := {"kind": "state_changed", "id": "", "entity_id": ""}
 	for kind in ["command", "scene_act", "move", "next", "prompt"]:
@@ -218,7 +288,19 @@ func _on_state_changed() -> void:
 				break
 		if event.kind != "state_changed":
 			break
+	if not _scene_action.is_empty():
+		event = _scene_event()
+	elif event.kind == "scene_act":
+		_view.start_scene_action()
 	_queue_record(event, cues, after)
+
+func _new_scene_lines(before: Dictionary, after: Dictionary) -> Array:
+	var previous: Array = before.get("scene", {}).get("texts", [])
+	var current: Array = after.get("scene", {}).get("texts", [])
+	for count in range(mini(previous.size(), current.size()), 0, -1):
+		if previous.slice(-count) == current.slice(0, count):
+			return current.slice(count)
+	return current
 
 func _queue_record(event: Dictionary, cues: Array, after: Dictionary) -> void:
 	_sequence += 1
@@ -233,6 +315,17 @@ func _queue_record(event: Dictionary, cues: Array, after: Dictionary) -> void:
 		if refused.has(message):
 			segment["refused"] = true
 		logs.append(segment)
+	var in_scene: bool = event.kind == "scene_act" and not after.get("scene", {}).is_empty()
+	if in_scene:
+		var scene_lines := _new_scene_lines(_previous, after)
+		if not scene_lines.is_empty():
+			logs.clear()
+			for message in scene_lines:
+				if message is String:
+					var segment := {"source_log_id": "%s:scene:%d" % [event_id, logs.size()], "text": message}
+					if refused.has(message):
+						segment["refused"] = true
+					logs.append(segment)
 	var record := {
 		"schema_version": 2, "session_id": _session_id, "event_id": event_id,
 		"action_id": event_id, "parent_event_id": null,
@@ -245,6 +338,11 @@ func _queue_record(event: Dictionary, cues: Array, after: Dictionary) -> void:
 		"original_ui_param_deltas": _gs.get("param_deltas").duplicate(true)
 	}
 	record["character_context"] = _describe_characters()
+	if in_scene:
+		record["log_surface"] = "scene"
+	if event.kind == "scene_act" and not _scene_action.is_empty():
+		record["action_parameters"] = {"command": _scene_action, "target": _scene_action.target, "source": "SexScene"}
+		_scene_action = {}
 	var input := _submitted_input
 	if not input.is_empty() and _view.hold(record):
 		record["player_input"] = input
@@ -342,7 +440,7 @@ func _append_control(records: Array) -> void:
 	file.close()
 
 func _flush(save_slot: String = "") -> void:
-	if _records.is_empty() and not _messages.is_empty() and save_slot.is_empty():
+	if not _messages.is_empty() and save_slot.is_empty():
 		_queue_record({"kind": "notice", "id": "", "entity_id": ""}, [], _snapshot())
 	_scheduled = false
 	_messages = []

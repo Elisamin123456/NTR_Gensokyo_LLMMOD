@@ -18,6 +18,13 @@ var _directory: String
 var _overlay: Control
 var _label: RichTextLabel
 var _command_bar: Control
+var _scene: Control
+var _scene_commands: Control
+var _scene_log: RichTextLabel
+var _scene_reply: RichTextLabel
+var _scene_log_color: Color
+var _scene_layout := false
+var _scene_generation := 0
 var _name_style: Script
 var _terms: Script
 var _wrap: Script
@@ -28,7 +35,7 @@ var _state: Object
 var _rows: Array = []
 var _front: Array = []
 var _waiting: Dictionary = {}
-var _last_reply := {}
+var _latest_turn := {}
 var _closed_day := 0
 var _last_text := ""
 var _painted := false
@@ -54,7 +61,7 @@ func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate
 	regenerate_button = Button.new()
 	regenerate_button.name = "LLMRegenerate"
 	regenerate_button.text = "重新生成"
-	regenerate_button.tooltip_text = "重新生成最近一次回复"
+	regenerate_button.tooltip_text = "重新生成最近一次对话的回复"
 	regenerate_button.size_flags_horizontal = Control.SIZE_SHRINK_END
 	regenerate_button.disabled = true
 	regenerate_button.hide()
@@ -96,7 +103,64 @@ func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate
 	_painted = false
 	_dirty = true
 
+func attach_scene(scene: Control) -> void:
+	_scene = scene
+	_scene_commands = scene.get("_buttons")
+	_scene_log = scene.get("_text")
+	_scene_reply = RichTextLabel.new()
+	_scene_reply.name = "LLMSceneLog"
+	_scene_reply.bbcode_enabled = true
+	_scene_reply.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_scene_reply.theme_type_variation = _scene_log.theme_type_variation
+	_scene_reply.add_theme_font_size_override("normal_font_size", _scene_log.get_theme_font_size("normal_font_size"))
+	_scene_reply.hide()
+	_scene_log.get_parent().add_child(_scene_reply)
+	_scene_layout = false
+
+func scene_active() -> bool:
+	return is_instance_valid(_scene) and _scene.is_visible_in_tree() and not _gs.get("state").get("scene").is_empty()
+
+func start_scene_action() -> void:
+	_scene_generation += 1
+	_show_scene_log("")
+	if _latest_turn.has("scene_generation"):
+		_show_reply_error("")
+
+func _show_scene_log(text: String) -> void:
+	if not is_instance_valid(_scene_reply):
+		return
+	if text.is_empty():
+		if _scene_reply.visible:
+			_scene_log.modulate = _scene_log_color
+		_scene_reply.hide()
+	else:
+		if not _scene_reply.visible:
+			_scene_log_color = _scene_log.modulate
+			_scene_log.modulate = Color(_scene_log_color, 0.0)
+		_scene_reply.text = text
+		_scene_reply.show()
+
+func _place_after(node: Control, anchor: Control) -> void:
+	var parent := anchor.get_parent()
+	if node.get_parent() != parent:
+		node.reparent(parent, false)
+	parent.move_child(node, anchor.get_index() + 1)
+
+func _sync_layout() -> void:
+	var in_scene := scene_active()
+	if in_scene == _scene_layout or not is_instance_valid(input_row):
+		return
+	disarm()
+	_scene_layout = in_scene
+	if not in_scene:
+		start_scene_action()
+	var anchor := _scene_log.get_parent() as Control if in_scene else _label
+	_place_after(input_row, _scene_commands if in_scene else _command_bar)
+	_place_after(regenerate_button, anchor)
+	_place_after(_reply_error, regenerate_button)
+
 func arm() -> void:
+	_sync_layout()
 	entry.editable = true
 	send_button.disabled = false
 	entry.placeholder_text = "输入对话，按回车或点击 exe 发送"
@@ -140,10 +204,11 @@ func _sync_source() -> void:
 		_rows.resize(log.size())
 		_front.clear()
 		_waiting.clear()
-		_last_reply.clear()
+		_latest_turn = {}
 		_closed_day = 0
 		_dirty = true
 		_show_reply_error("")
+		start_scene_action()
 
 func _show_reply_error(message: String) -> void:
 	if is_instance_valid(_reply_error):
@@ -153,17 +218,23 @@ func _show_reply_error(message: String) -> void:
 func close_day(day: int) -> void:
 	_closed_day = day
 
+func _on_turn_surface(turn: Dictionary) -> bool:
+	if turn.has("scene_generation"):
+		return scene_active() and turn.scene_generation == _scene_generation
+	return true
+
 func _can_retry() -> bool:
-	if not enabled or not _waiting.is_empty() or _last_reply.is_empty():
+	if not enabled or not _waiting.is_empty() or _latest_turn.is_empty() or not _on_turn_surface(_latest_turn):
 		return false
-	var reply := _last_reply
-	if reply.day <= _closed_day or reply.day != int(_state.get("day")):
+	var turn := _latest_turn
+	if turn.day <= _closed_day or turn.day != int(_state.get("day")):
 		return false
-	for source in reply.sources:
-		if source == reply.extra.source_log_id:
-			if not reply.extras.has(reply.extra) or (reply.anchor != null and not _rows.has(reply.anchor)):
-				return false
-		elif not reply.rows.any(func(row): return row.source_log_id == source and _rows.has(row)):
+	if turn.has("scene_generation"):
+		return true
+	if turn.anchor != null and not _rows.has(turn.anchor):
+		return false
+	for source in turn.sources:
+		if source != turn.extra.source_log_id and not turn.rows.any(func(row): return row.source_log_id == source and _rows.has(row)):
 			return false
 	return true
 
@@ -171,24 +242,31 @@ func _retry_reply() -> void:
 	_sync_source()
 	if not _can_retry():
 		return
-	var pending := _last_reply
+	var pending := _latest_turn
 	_show_reply_error("")
-	_last_reply = {}
 	pending.attempt += 1
-	var first := true
-	for row in pending.rows:
-		if row.source_log_id in pending.sources:
-			row["display"] = "…" if first else ""
-			first = false
-	if pending.extra.source_log_id in pending.sources:
-		pending.extra["display"] = "…" if first else ""
+	_wait_for_reply(pending)
+	regenerate_button.disabled = true
+	_regenerate.call({"record_type": "regenerate", "event_id": pending.event_id,
+		"sequence": pending.sequence, "attempt": pending.attempt})
+
+func _wait_for_reply(pending: Dictionary) -> void:
 	pending.deadline = Time.get_ticks_msec() + (API_WAIT_MSEC if _call_api else WAIT_MSEC)
 	_waiting[pending.sequence] = pending
-	regenerate_button.disabled = true
+	if pending.has("scene_generation"):
+		_show_scene_log("…")
+		return
+	var first := true
+	for row in pending.rows:
+		if _rows.has(row) and (pending.sources.is_empty() or row.source_log_id in pending.sources):
+			row["display"] = "…" if first else ""
+			first = false
+	if not pending.extras.has(pending.extra):
+		pending.extras.append(pending.extra)
+	if first or pending.extra.source_log_id in pending.sources:
+		pending.extra["display"] = "…" if first else ""
 	_dirty = true
 	paint()
-	_regenerate.call({"record_type": "regenerate", "event_id": pending.event_id,
-		"sequence": pending.sequence, "attempt": pending.attempt, "sources": pending.sources.duplicate()})
 
 func track_message(text: String) -> Dictionary:
 	_sync_source()
@@ -211,38 +289,34 @@ func hold(record: Dictionary) -> bool:
 	if not enabled or not is_instance_valid(_label):
 		return false
 	_show_reply_error("")
-	var ids: Dictionary = {}
-	for segment in record.log_segments:
-		ids[segment.source_log_id] = true
-	var rows: Array = []
-	for row in _rows:
-		if row != null and ids.has(row.get("source_log_id", "")):
-			row["display"] = "…" if rows.is_empty() else ""
-			rows.append(row)
-	# The interpreter can use this display-only slot when no original line is suitable.
-	var anchor = null
-	var extras := _front
-	if not _source.is_empty():
-		if _rows[-1] == null:
-			_rows[-1] = {"original": _source[-1]}
-		anchor = _rows[-1]
-		if not anchor.has("extras"):
-			anchor["extras"] = []
-		extras = anchor.extras
-	var extra := {"source_log_id": record.event_id + ":fallback"}
-	if rows.is_empty():
-		extra["display"] = "…"
-	extras.append(extra)
-	_waiting[int(record.sequence)] = {"event_id": record.event_id, "rows": rows,
-		"anchor": anchor, "extras": extras, "extra": extra,
-		"sequence": int(record.sequence), "day": int(record.state_after.get("day", 0)), "attempt": 0,
-		"deadline": Time.get_ticks_msec() + (API_WAIT_MSEC if _call_api else WAIT_MSEC)}
-	_dirty = true
-	paint()
+	var pending := {"event_id": record.event_id, "sequence": int(record.sequence),
+		"day": int(record.state_after.get("day", 0)), "attempt": 0, "sources": []}
+	if record.get("log_surface") == "scene" and scene_active():
+		pending.merge({"scene_generation": _scene_generation, "scene_lines": record.log_segments})
+	else:
+		var ids: Dictionary = {}
+		for segment in record.log_segments:
+			ids[segment.source_log_id] = true
+		var rows := _rows.filter(func(row): return row != null and ids.has(row.get("source_log_id", "")))
+		# The interpreter can use this display-only slot when no original line is suitable.
+		var anchor = null
+		var extras := _front
+		if not _source.is_empty():
+			if _rows[-1] == null:
+				_rows[-1] = {"original": _source[-1]}
+			anchor = _rows[-1]
+			if not anchor.has("extras"):
+				anchor["extras"] = []
+			extras = anchor.extras
+		pending.merge({"rows": rows, "anchor": anchor, "extras": extras,
+			"extra": {"source_log_id": record.event_id + ":fallback"}})
+	_latest_turn = pending
+	_wait_for_reply(pending)
 	return true
 
 func tick(before_reply: Callable) -> Array:
 	_sync_source()
+	_sync_layout()
 	var applied: Array = []
 	var path := _directory.path_join("log_mode.json")
 	var mode = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else {}
@@ -257,15 +331,16 @@ func tick(before_reply: Callable) -> Array:
 				applied.append(_ack(dropped, []))
 			disarm()
 			_show_reply_error("")
-			_last_reply.clear()
+			_latest_turn = {}
 			_front.clear()
+			_show_scene_log("")
 			for row in _rows:
 				if row != null:
 					row.erase("display")
 					row.erase("extras")
 		_dirty = true
 	if is_instance_valid(input_row):
-		input_row.visible = enabled and _command_bar.is_visible_in_tree()
+		input_row.visible = enabled and (_scene_layout or _command_bar.is_visible_in_tree())
 	for sequence in _waiting.keys():
 		var pending: Dictionary = _waiting[sequence]
 		var suffix := "" if pending.attempt == 0 else "-%d" % pending.attempt
@@ -275,21 +350,24 @@ func tick(before_reply: Callable) -> Array:
 			DirAccess.remove_absolute(reply_path)
 			if reply is Dictionary and reply.get("event_id") == pending.event_id and reply.get("lines") is Dictionary:
 				before_reply.call()
-				var sources := _release(sequence, reply.lines)
-				_show_reply_error(str(reply.get("error", "")))
-				if not sources.is_empty():
-					pending["sources"] = sources
-					_last_reply = pending
-				applied.append(_ack(pending, sources))
+				applied.append(_finish_reply(pending, reply.lines, str(reply.get("error", ""))))
 		if _waiting.has(sequence) and Time.get_ticks_msec() >= int(pending.deadline):
-			_release(sequence, {})
-			_show_reply_error("等待回复超时")
-			applied.append(_ack(pending, []))
+			applied.append(_finish_reply(pending, {}, "等待回复超时"))
 	if is_instance_valid(regenerate_button):
 		regenerate_button.visible = enabled
 		regenerate_button.disabled = not _can_retry()
 	paint()
 	return applied
+
+func _finish_reply(pending: Dictionary, lines: Dictionary, error: String) -> Dictionary:
+	var sources := _release(pending.sequence, lines)
+	if pending.sequence == _latest_turn.get("sequence"):
+		pending.sources = sources
+		if _on_turn_surface(pending):
+			_show_reply_error(error)
+		if sources.is_empty() and error.is_empty():
+			_latest_turn = {}
+	return _ack(pending, sources)
 
 func _ack(pending: Dictionary, sources: Array) -> Dictionary:
 	return {"record_type": "reply_applied", "event_id": pending.event_id,
@@ -297,6 +375,9 @@ func _ack(pending: Dictionary, sources: Array) -> Dictionary:
 
 func _release(sequence: int, replacement: Dictionary) -> Array:
 	var pending: Dictionary = _waiting[sequence]
+	if pending.has("scene_generation"):
+		_waiting.erase(sequence)
+		return _release_scene(pending, replacement)
 	var sources: Array = []
 	for row in pending.rows:
 		var text = replacement.get(row.source_log_id)
@@ -311,10 +392,34 @@ func _release(sequence: int, replacement: Dictionary) -> Array:
 		extra["display"] = text
 		sources.append(extra.source_log_id)
 	else:
+		extra.erase("display")
 		pending.extras.erase(extra)
 	_waiting.erase(sequence)
 	_dirty = true
 	return sources
+
+func _release_scene(pending: Dictionary, replacement: Dictionary) -> Array:
+	var accepted := []
+	if not scene_active() or pending.scene_generation != _scene_generation:
+		return accepted
+	var lines: Array = []
+	for line in pending.scene_lines:
+		var text = replacement.get(line.source_log_id)
+		if text is String:
+			lines.append(text)
+			accepted.append(line.source_log_id)
+		else:
+			lines.append(line.text)
+	var fallback: String = pending.event_id + ":fallback"
+	if replacement.get(fallback) is String:
+		lines.append(replacement[fallback])
+		accepted.append(fallback)
+	var text := ""
+	if not accepted.is_empty():
+		text = _name_style.call("dialogue_lines", _state, lines, {}, _refused_color)
+		text = _wrap.call("apply", text, true)
+	_show_scene_log(text)
+	return accepted
 
 func paint() -> void:
 	if not is_instance_valid(_label):
@@ -366,6 +471,7 @@ func snapshot() -> Dictionary:
 	if not is_instance_valid(_label):
 		return {}
 	return {"text": _label.get_parsed_text(), "markup": _label.text, "pending": _waiting.size(),
+		"scene_input": _scene_layout, "scene_text": _scene_reply.get_parsed_text() if is_instance_valid(_scene_reply) and _scene_reply.is_visible_in_tree() else "",
 		"reply_error": _reply_error.text if _reply_error.is_visible_in_tree() else "",
 		"input_visible": entry.is_visible_in_tree(), "input_path": str(entry.get_path()),
 		"index_below_commands": input_row.get_index() == _command_bar.get_index() + 1,

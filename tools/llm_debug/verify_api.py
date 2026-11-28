@@ -19,6 +19,7 @@ from .verify_event_hook import wait_for
 @contextmanager
 def local_api(action="远程角色动作"):
     calls = []
+    recovery_attempts = 0
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -37,6 +38,7 @@ def local_api(action="远程角色动作"):
             self.reply({"data": [{"id": "test-a"}, {"id": "test-b"}]})
 
         def do_POST(self):
+            nonlocal recovery_attempts
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, self.headers.get("Authorization"), body))
             schema = body.get("response_format", {}).get("json_schema", {})
@@ -45,9 +47,14 @@ def local_api(action="远程角色动作"):
                                      ensure_ascii=False)
             elif "response_format" in body:
                 prompt = json.loads(body["messages"][-1]["content"])
-                if prompt["input"] == "API 故障测试":
-                    self.reply({"error": {"message": "unavailable"}}, status=503)
-                    return
+                if prompt["input"] in ("API 故障测试", "scene input test"):
+                    recovery_attempts += 1
+                    if recovery_attempts == 1:
+                        self.reply({"error": {"message": "unavailable"}}, status=503)
+                        return
+                    if recovery_attempts == 2 and prompt["input"] == "API 故障测试":
+                        self.reply({"choices": [{"message": {"content": '{"log_output":[]}'}}]})
+                        return
                 turns = sum(1 for _, _, item in calls
                             if item and item.get("response_format", {}).get("json_schema", {}).get("name") == "roleplay_log")
                 template = prompt["output_format"].split("请你以:'", 1)[-1].splitlines()
@@ -150,6 +157,28 @@ def verify():
             wait_for(failed, timeout=8)
             assert len(calls) == 8 and len(debugger.scheduler.history) == 3
             assert debugger.turns[-1].response is None and "HTTP 503" in debugger.turns[-1].result["error"]
+            failed_turn = debugger.turns[-1]
+            failed_id = failed_turn.result["event_id"]
+            events_after_failure = len(debugger.records)
+            prefix_history = list(debugger.scheduler.history)
+            (debugger.hook.directory / "probe_retry_failure").touch()
+
+            def recovered():
+                debugger.read_session()
+                stdout = channel.read_stdout()
+                assert "ERROR:" not in stdout, stdout
+                return "API_FAILED_TURN_RETRY_VERIFIED" in stdout and failed_id in debugger.scheduler.history_events
+
+            wait_for(recovered, timeout=10)
+            assert len(calls) == 10 and len(debugger.records) == events_after_failure
+            assert all(body["messages"][-1]["content"] == failed_turn.payload for _, _, body in calls[-3:])
+            assert json.loads(failed_turn.payload)["input"] == "API 故障测试"
+            assert debugger.turns[-1].result["attempt"] == 2
+            assert debugger.scheduler.history[:-1] == prefix_history
+            assert debugger.scheduler.history[-1]["玩家说"] == "API 故障测试"
+            assert debugger.scheduler.history_events.count(failed_id) == 1
+            assert all(sum(entry.get("fallback_event_id") == failed_id for entry in journal["entries"]) <= 1
+                       for journal in debugger.scheduler.character_memory.snapshot().values())
             debugger.call_api.get.return_value = False
             debugger.toggle_api()
             assert not bridge.settings().call_api
@@ -159,10 +188,10 @@ def verify():
                 debugger.read_session()
                 stdout = channel.read_stdout()
                 assert "ERROR:" not in stdout, stdout
-                return "API_SWITCH_OFF_VERIFIED" in stdout and len(debugger.scheduler.history) == 3
+                return "API_SWITCH_OFF_VERIFIED" in stdout and len(debugger.scheduler.history) == 4
 
             wait_for(mock_done, timeout=8)
-            assert len(calls) == 8
+            assert len(calls) == 10
             assert debugger.turns[-1].response["log_output"] == [{"dialogue": "对话内容", "action": "角色动作"}]
             assert debugger.turns[-1].result["api"] is False
             debugger.call_api.get.return_value = True
@@ -173,11 +202,13 @@ def verify():
                 debugger.read_session()
                 stdout = channel.read_stdout()
                 assert "ERROR:" not in stdout, stdout
-                return "NATIVE_DAY_ENDED" in stdout and any(
-                    journal["summaries"] for journal in debugger.scheduler.character_memory.snapshot().values())
+                return ("NATIVE_DAY_ENDED" in stdout
+                        and debugger._api_turn is None and debugger._daily_work is None
+                        and any(journal["summaries"]
+                                for journal in debugger.scheduler.character_memory.snapshot().values()))
 
             wait_for(day_done, timeout=10)
-            assert len(calls) == 9 and calls[-1][2]["response_format"]["json_schema"]["name"] == "daily_memory"
+            assert len(calls) == 11 and calls[-1][2]["response_format"]["json_schema"]["name"] == "daily_memory"
             assert "第一轮 API 游戏对话" in calls[-1][2]["messages"][0]["content"]
             assert "远程角色对白3" not in calls[-1][2]["messages"][0]["content"]
             assert "远程角色对白4" in calls[-1][2]["messages"][0]["content"]
@@ -192,6 +223,7 @@ def verify():
             "model_list_and_key_persisted": True, "native_custom_pages_saved": True,
             "per_character_journal_in_prompt": True, "empty_input_skips_http": True,
             "mock_only_in_debugger": True, "http_failure_keeps_native_log_and_shows_error": True,
+            "api_and_format_errors_retry_same_input_without_touching_previous_reply": True,
             "native_day_end_summary_once": True,
             "native_regenerate_replaced_log_memory_and_preserved_state": True,
             "local_http_requests": len(calls)}
