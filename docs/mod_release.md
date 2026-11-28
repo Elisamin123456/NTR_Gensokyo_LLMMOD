@@ -4,23 +4,23 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `modsetup.exe` | 安装独立的 Mod 资源包、Godot 和 Python 运行时。 |
+| `modsetup.exe` | 安装 Mod 脚本和 Python 运行时，通过原作 EXE 加载 Mod。 |
 | `modstart.exe` | 打开原作标题界面，玩家可新建或读取存档。Mod 日志和模型服务在后台运行。 |
-| `debug.exe` | 打开 Mod 游戏和 Debugger，并开启原作调试界面。 |
+| `debug.exe` | 同时打开游戏和 Mod Debugger。 |
 
-安装器在本地基于解包资源构建可独立加载的 Mod 资源包，启动时由配套 Godot 加载。开发源码位于 `extracted`。两个发布入口共用原作同目录下 `.llm_mod/userdata` 中的 Mod 存档、记忆和 API 设置。正式入口的对话由已配置的 API 生成，未连接或调用失败时在日志下方报错并保留原作日志。固定测试回复仅用于 Debugger 的预览。
+安装器在私有目录中为原作 EXE 创建启动入口和 `override.cfg`，由原作 Godot 运行时加载 Mod。安装阶段通过原作的资源接口读取本地 Prompt 所需的标签和角色数据。两个入口共用 `.llm_mod/userdata` 中的 Mod 存档、记忆和 API 设置。正式入口的对话由已配置的 API 生成，未连接或调用失败时在日志下方报错并保留原作日志。固定测试回复仅用于 Debugger 的预览。
 
 ## 重新构建
 
-公开发布使用 `--mod-only`。安装时，从原作同级的 `extracted` 目录读取本地资源并构建运行包。构建前，把对应 Godot 版本的 `LICENSE.txt` 和 `COPYRIGHT.txt` 放在 Godot EXE 旁边。
+公开发布使用 `--native-overlay`。构建时读取原作 EXE 的版本指纹。发布包提供 Mod 脚本和 Python，安装端直接使用原作的 EXE。
 
 ```powershell
-python -X utf8 -m tools.llm_debug.build_release --original '..\ふしだら幻想郷_v1.07.exe' --mod-only
+python -X utf8 -m tools.llm_debug.build_release --original '..\ふしだら幻想郷_v1.07.exe' --native-overlay
 ```
 
 公开版同时生成可以随 Release 提供的 `modstart.exe`。初次安装时，由 `modsetup.exe` 配置运行时和两个启动器。
 
-在已有的解包开发目录，可以构建含本地资源的安装包用于本机测试。
+在已有的解包开发目录，可以构建完整安装包。它在构建时嵌入原作资源，安装端只需把 `modsetup.exe` 放到受支持的原作 EXE 旁边。
 
 ```powershell
 python -X utf8 -m tools.llm_debug.build_release --original '..\ふしだら幻想郷_v1.07.exe'

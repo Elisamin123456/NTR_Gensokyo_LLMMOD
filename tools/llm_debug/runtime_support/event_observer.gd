@@ -1,9 +1,9 @@
 extends Node
 ## Observe settlement. Log replacements go to the existing display only.
 
-const LogViewHook = preload("res://llm_debug/log_view_hook.gd")
-const SaveHook = preload("res://llm_debug/save_hook.gd")
-const APISettingsHook = preload("res://llm_debug/api_settings_hook.gd")
+const LogViewHook = preload("./log_view_hook.gd")
+const SaveHook = preload("./save_hook.gd")
+const APISettingsHook = preload("./api_settings_hook.gd")
 
 var _gs: Node
 var _directory := ""
@@ -27,6 +27,11 @@ var _executing := false
 
 func _ready() -> void:
 	print("LLM_EVENT_OBSERVER_READY")
+	var setup_data := OS.get_environment("LLM_MOD_SETUP_DATA")
+	if not setup_data.is_empty() and DisplayServer.get_name() == "headless":
+		var setup: Script = load(get_script().resource_path.get_base_dir().path_join("native_setup.gd"))
+		get_tree().quit(0 if setup.call("copy_prompt_data", setup_data) else 1)
+		return
 	var bridge := OS.get_environment("LLM_MOD_BRIDGE_DIR")
 	for argument in OS.get_cmdline_user_args():
 		if argument.begins_with("--autoplay="):
@@ -34,6 +39,12 @@ func _ready() -> void:
 			break
 	if bridge.is_empty():
 		return
+	var save_mode := OS.get_environment("LLM_MOD_SAVE_MODE")
+	if not save_mode.is_empty():
+		var setup: Script = load(get_script().resource_path.get_base_dir().path_join("native_setup.gd"))
+		if not setup.call("configure_save_mode", save_mode):
+			get_tree().quit(1)
+			return
 	_directory = bridge.path_join("events")
 	DirAccess.make_dir_recursive_absolute(_directory)
 	_session_id = "%d-%d" % [Time.get_unix_time_from_system(), OS.get_process_id()]
@@ -53,6 +64,10 @@ func _ready() -> void:
 	get_tree().root.child_entered_tree.connect(_on_root_child)
 	_attach_main.call_deferred()
 	_publish_ready.call_deferred(_previous)
+	var fixture := OS.get_environment("LLM_MOD_VERIFY_LOG")
+	if not fixture.is_empty() and DisplayServer.get_name() == "headless":
+		var script: Script = load(fixture)
+		add_child(script.new())
 
 func _publish_ready(opening: Dictionary) -> void:
 	# The main scene applies language and options after the autoload enters.

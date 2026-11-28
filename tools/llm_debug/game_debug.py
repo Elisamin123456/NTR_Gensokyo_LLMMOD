@@ -37,7 +37,7 @@ def inspect_engine(engine: str) -> dict:
 @dataclass
 class LaunchProfile:
     engine: str = ""
-    project: str = str(PROJECT_ROOT)
+    project: str | None = str(PROJECT_ROOT)
     bridge_dir: str = str(Path(__file__).resolve().parent / ".local" / "game_bridge")
     headless: bool = False
     engine_args: list[str] = field(default_factory=lambda: ["--debug"])
@@ -48,12 +48,14 @@ class LaunchProfile:
     def command(self) -> list[str]:
         if not self.engine:
             raise ValueError("请指定 Godot 4.7.2 编辑器或 debug 构建的 EXE；发行版 EXE 不会启用原作调试桥")
-        project = Path(self.project).resolve()
-        target = "--main-pack" if project.is_file() else "--path"
+        target = []
+        if self.project is not None:
+            project = Path(self.project).resolve()
+            target = ["--main-pack" if project.is_file() else "--path", str(project)]
         game_args = self.game_args
         if self.native_autoplay:
             game_args = ["--autoplay=" + str(Path(self.bridge_dir).resolve()), *game_args]
-        return [self.engine, target, str(project), *(["--headless"] if self.headless else []),
+        return [self.engine, *target, *(["--headless"] if self.headless else []),
                 *self.engine_args, *(["--", *game_args] if game_args else [])]
 
     def save(self, path: Path):
@@ -110,19 +112,25 @@ development operations in a separate adapter; LLM responses never reach this cla
         if self.process is not None and self.process.poll() is None:
             raise RuntimeError("本工具已启动一个调试进程，请先停止它")
         command = self.profile.command()
-        if not inspect_engine(self.profile.engine)["path_overrides"]:
+        embedded = self.profile.project is None
+        if not embedded and not inspect_engine(self.profile.engine)["path_overrides"]:
             raise ValueError("所选 EXE 未开放 --path/--main-pack，不能调试解包工程；请选择 Godot 编辑器/debug 构建")
         self.directory.mkdir(parents=True, exist_ok=True)
         if self.stdout_file is not None:
             self.stdout_file.close()
-        self.stdout_file = (self.directory / "stdout.log").open("w", encoding="utf-8")
-        target = Path(self.profile.project).resolve()
+            self.stdout_file = None
+        log = self.directory / "stdout.log"
+        if embedded:
+            command[1:1] = ["--log-file", str(log)]
+        else:
+            self.stdout_file = log.open("w", encoding="utf-8")
+        target = Path(self.profile.engine if embedded else self.profile.project).resolve()
         environment = {**os.environ, **self.profile.environment}
         if not self.profile.native_autoplay:
             # User arguments activate the original game's scripted launch path.
             environment["LLM_MOD_BRIDGE_DIR"] = str(self.directory)
         self.process = self.popen(command, cwd=str(target if target.is_dir() else target.parent),
-            stdout=self.stdout_file, stderr=subprocess.STDOUT,
+            stdout=subprocess.DEVNULL if embedded else self.stdout_file, stderr=subprocess.STDOUT,
             env=environment,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         return self.process.pid
@@ -149,7 +157,7 @@ development operations in a separate adapter; LLM responses never reach this cla
         return path.read_text(encoding="utf-8", errors="replace")[-40000:] if path.exists() else ""
 
     def snapshot(self, scope: Scope) -> dict:
-        target = Path(self.profile.project).resolve()
+        target = Path(self.profile.project).resolve() if self.profile.project is not None else PROJECT_ROOT
         return self.projector(self.read_result(), scope, target if target.is_dir() else PROJECT_ROOT)
 
     def status(self) -> dict:

@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -56,6 +57,7 @@ internal static class Program
         public string original_sha256 { get; set; }
         public string release_id { get; set; }
         public bool local_game_assets { get; set; }
+        public bool native_overlay { get; set; }
     }
 
     private static void Install()
@@ -87,7 +89,9 @@ internal static class Program
             CheckLaunchers(oldRelease, launcherHash);
             Directory.CreateDirectory(release);
             archive.ExtractToDirectory(release);
-            if (package.local_game_assets)
+            if (package.native_overlay)
+                PrepareNativeOverlay(original, release);
+            else if (package.local_game_assets)
                 PrepareLocalGame(extracted, release);
             File.WriteAllText(Path.Combine(release, "original.txt"), Path.GetFileName(original), new UTF8Encoding(false));
 
@@ -106,6 +110,50 @@ internal static class Program
             File.WriteAllText(marker, id, new UTF8Encoding(false));
             Publish(marker, active);
         }
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLink(string link, string existingFile, IntPtr reserved);
+
+    private static void PrepareNativeOverlay(string original, string release)
+    {
+        string game = Path.Combine(release, "game");
+        Directory.CreateDirectory(game);
+        string executable = Path.Combine(game, "original.exe");
+        if (!CreateHardLink(executable, original, IntPtr.Zero))
+            File.Copy(original, executable);
+        string script = Path.Combine(release, "tools", "llm_debug", "runtime_support", "event_observer.gd");
+        File.WriteAllText(Path.Combine(game, "override.cfg"),
+            "[autoload]\nLLMDebugEventObserver=\"*" + script.Replace('\\', '/') +
+            "\"\n[application]\nrun/flush_stdout_on_print=true\n", new UTF8Encoding(false));
+
+        string data = Path.Combine(release, "data");
+        string marker = Path.Combine(data, ".ready");
+        string scratch = Path.Combine(game, "setup");
+        Directory.CreateDirectory(scratch);
+        string log = Path.Combine(scratch, "godot.log");
+        var launch = new ProcessStartInfo();
+        launch.FileName = executable;
+        launch.WorkingDirectory = game;
+        launch.Arguments = "--headless --max-fps 60 --quit-after 120 --log-file " + Quote(log);
+        launch.CreateNoWindow = true;
+        launch.UseShellExecute = false;
+        launch.EnvironmentVariables["LLM_MOD_SETUP_DATA"] = data;
+        foreach (string name in new[] { "APPDATA", "LOCALAPPDATA", "TEMP", "TMP" })
+            launch.EnvironmentVariables[name] = scratch;
+        using (Process process = Process.Start(launch))
+        {
+            if (!process.WaitForExit(20000))
+            {
+                process.Kill();
+                process.WaitForExit();
+                throw new InvalidOperationException("等待原作载入 Mod 超时。日志 " + log);
+            }
+            if (process.ExitCode != 0 || !File.Exists(marker))
+                throw new InvalidOperationException("原作未能载入 Mod 或读取 Prompt 数据。日志 " + log);
+        }
+        File.Delete(marker);
     }
 
     private static void PrepareLocalGame(string extracted, string release)

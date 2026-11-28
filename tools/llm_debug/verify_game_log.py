@@ -27,14 +27,16 @@ def _verify(profile, root, endpoint, calls):
     root.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="native-log-", dir=root))
     profile = profile or LaunchProfile.load(LOCAL / "game_debug.json")
-    environment = {name: str(directory / name.lower()) for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP")}
-    for path in environment.values():
-        Path(path).mkdir()
+    environment = dict(profile.environment)
+    for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+        path = directory / name.lower()
+        path.mkdir()
+        environment[name] = str(path)
     script = Path(__file__).parent / "fixtures" / "native_log_probe.gd"
+    environment["LLM_MOD_VERIFY_LOG"] = str(script)
     debugger = Debugger.__new__(Debugger)
     debugger.profile = replace(profile, headless=True, environment=environment,
-                               bridge_dir=str(directory / "bridge"),
-                               engine_args=[*profile.engine_args, "--script", str(script)])
+                               bridge_dir=str(directory / "bridge"))
     debugger.hook, debugger.channel = None, None
     debugger.ready = False
     debugger.allow_mock = profile.native_autoplay

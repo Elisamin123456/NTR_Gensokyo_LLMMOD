@@ -10,16 +10,21 @@ from .game_debug import LaunchProfile, PROJECT_ROOT, start_test_game
 
 
 def profile_for(data_dir, mode):
-    engine = PROJECT_ROOT / "engine" / "Godot.exe"
-    pack = PROJECT_ROOT / "game" / "original_game.zip"
+    original = PROJECT_ROOT / "game" / "original.exe"
+    embedded = original.is_file()
+    engine = original if embedded else PROJECT_ROOT / "engine" / "Godot.exe"
+    pack = None if embedded else str(PROJECT_ROOT / "game" / "original_game.zip")
+    native_debug = not embedded and mode == "debug"
     env = {name: str(data_dir / folder) for name, folder in
            (("APPDATA", "appdata"), ("LOCALAPPDATA", "localappdata"), ("TEMP", "temp"), ("TMP", "temp"))}
     for folder in set(env.values()):
         Path(folder).mkdir(parents=True, exist_ok=True)
-    return LaunchProfile(engine=str(engine), project=str(pack), bridge_dir=str(data_dir / "bridge"),
+    if embedded:
+        env["LLM_MOD_SAVE_MODE"] = mode
+    return LaunchProfile(engine=str(engine), project=pack, bridge_dir=str(data_dir / "bridge"),
                          environment=env, engine_args=["--max-fps", "60"],
-                         native_autoplay=mode == "debug",
-                         game_args=["--lang=zh_CN", "--debug-ui"] if mode == "debug" else [])
+                         native_autoplay=native_debug,
+                         game_args=["--lang=zh_CN", "--debug-ui"] if native_debug else [])
 
 
 def run_window(data_dir, mode, profile):
@@ -59,9 +64,11 @@ def verify_title(profile, root):
 
     root.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix="native-title-", dir=root))
-    environment = {name: str(directory / name.lower()) for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP")}
-    for folder in environment.values():
-        Path(folder).mkdir()
+    environment = dict(profile.environment)
+    for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+        folder = directory / name.lower()
+        folder.mkdir()
+        environment[name] = str(folder)
     channel = start_test_game(replace(profile, headless=True, environment=environment,
                                       bridge_dir=str(directory / "bridge")))
     try:
