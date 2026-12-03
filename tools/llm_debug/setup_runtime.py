@@ -18,7 +18,7 @@ from .game_debug import PROJECT_ROOT, LaunchProfile, inspect_engine
 LOCAL = Path(__file__).resolve().parent / ".local"
 RUNTIME_FOLDERS = [".godot", "art", "audio", "background", "data", "scenes", "scripts", "theme"]
 RUNTIME_FILES = ["project.binary", "icudt_godot.dat", "icon.png", "icon.png.import", "default_bus_layout.tres.remap"]
-HOOK_SCRIPTS = ("event_observer.gd", "log_view_hook.gd", "save_hook.gd", "api_settings_hook.gd")
+HOOK_SCRIPTS = ("event_observer.gd", "log_view_hook.gd", "save_hook.gd", "api_settings_hook.gd", "native_setup.gd")
 OVERRIDE_CONFIG = '[autoload]\nLLMDebugEventObserver="*res://llm_debug/event_observer.gd"\n'
 
 

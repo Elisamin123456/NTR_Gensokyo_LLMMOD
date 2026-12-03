@@ -21,6 +21,9 @@ def profile_for(data_dir, mode):
         Path(folder).mkdir(parents=True, exist_ok=True)
     if embedded:
         env["LLM_MOD_SAVE_MODE"] = mode
+    shared_save = data_dir.parent.parent / "save"
+    if shared_save.is_dir():
+        env["LLM_MOD_SAVE_DIR"] = str(shared_save)
     return LaunchProfile(engine=str(engine), project=pack, bridge_dir=str(data_dir / "bridge"),
                          environment=env, engine_args=["--max-fps", "60"],
                          native_autoplay=native_debug,
@@ -65,6 +68,7 @@ def verify_title(profile, root):
     root.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix="native-title-", dir=root))
     environment = dict(profile.environment)
+    environment.pop("LLM_MOD_SAVE_DIR", None)
     for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
         folder = directory / name.lower()
         folder.mkdir()

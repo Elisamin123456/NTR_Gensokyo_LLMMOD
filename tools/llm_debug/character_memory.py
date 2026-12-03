@@ -373,7 +373,7 @@ def _preserve_long_term(existing, merged):
         return incoming
     if not incoming:
         return base
-    norm = lambda line: re.sub(r"^[\s\-*•·\d.、]+", "", line).strip()
+    norm = lambda line: re.sub(r"^(?:[\s\-*•·]+|\d+[.、]\s*)", "", line).strip()
     incoming_norm = norm(incoming)
     kept = []
     for line in base.splitlines():

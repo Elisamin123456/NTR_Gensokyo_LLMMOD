@@ -1,9 +1,19 @@
 extends RefCounted
 ## Cache the original game's local prompt labels through its own resource API.
 
-static func configure_save_mode(mode: String) -> bool:
+static func configure_save_mode(mode: String, custom_dir: String = "") -> bool:
 	var save_dir: Script = load("res://scripts/save_dir.gd")
 	save_dir.call("setup", false)
+	if not custom_dir.is_empty():
+		var normalized := custom_dir.replace("\\", "/")
+		if not normalized.ends_with("/"):
+			normalized += "/"
+		if DirAccess.make_dir_recursive_absolute(normalized) != OK:
+			push_error("Cannot open shared save directory: " + normalized)
+			return false
+		save_dir.set("base", normalized)
+		save_dir.call("_apply")
+		return true
 	if mode == "debug":
 		# The previous bundled runtime used this dev-run folder for --autoplay.
 		var base := "user://dev_runs/d41d8cd9/"

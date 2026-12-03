@@ -283,10 +283,20 @@ class DebugWorkspace(ttk.Frame):
             name = ACTOR_LABELS.get(actor, actor)
             tiers = {"long_term": "", "summaries": "", "today": scheduler.character_memory.current(actor, name, scheduler.day)}
         lt, sm, td = tiers.get("long_term", ""), tiers.get("summaries", ""), tiers.get("today", "")
-        self._loaded_tiers = (actor, lt.strip(), sm.strip(), td.strip())
+        self._loaded_tiers = (actor, scheduler.day, lt.strip(), sm.strip(), td.strip())
         _set_text(self.lt_box, lt)
         _set_text(self.sum_box, sm)
         _set_text(self.today_box, td)
+
+    def refresh_memory_if_clean(self) -> None:
+        prev = getattr(self, "_loaded_tiers", None)
+        if prev is None:
+            self.refresh_memory_tab()
+            return
+        actor = self.mem_actor.get()
+        lt, sm, td = _get_text(self.lt_box), _get_text(self.sum_box), _get_text(self.today_box)
+        if prev[0] == actor and (lt, sm, td) == (prev[2], prev[3], prev[4]):
+            self.refresh_memory_tab()
 
     def save_memory_tab(self) -> None:
         actor = self.mem_actor.get()
@@ -294,9 +304,13 @@ class DebugWorkspace(ttk.Frame):
         lt, sm, td = _get_text(self.lt_box), _get_text(self.sum_box), _get_text(self.today_box)
         prev = getattr(self, "_loaded_tiers", None)
         same_actor = prev is not None and prev[0] == actor
-        lt_arg = None if (same_actor and lt == prev[1]) else lt
-        sm_arg = None if (same_actor and sm == prev[2]) else sm
-        td_arg = None if (same_actor and td == prev[3]) else td
+        day_changed = same_actor and prev[1] != scheduler.day
+        lt_arg = None if (same_actor and lt == prev[2]) else lt
+        sm_arg = None if (same_actor and sm == prev[3]) else sm
+        td_arg = None if (same_actor and td == prev[4]) else td
+        if day_changed and (sm_arg is not None or td_arg is not None):
+            self.status_var.set("游戏已跨日，请先点击「刷新数据」再编辑往日摘要或今日流水（长期记忆可单独保存）。")
+            return
         if lt_arg is None and sm_arg is None and td_arg is None:
             self.status_var.set("记忆内容未变化，无需保存。")
             return

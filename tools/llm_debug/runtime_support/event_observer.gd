@@ -43,9 +43,10 @@ func _ready() -> void:
 	if bridge.is_empty():
 		return
 	var save_mode := OS.get_environment("LLM_MOD_SAVE_MODE")
-	if not save_mode.is_empty():
+	var save_dir_override := OS.get_environment("LLM_MOD_SAVE_DIR")
+	if not save_mode.is_empty() or not save_dir_override.is_empty():
 		var setup: Script = load(get_script().resource_path.get_base_dir().path_join("native_setup.gd"))
-		if not setup.call("configure_save_mode", save_mode):
+		if not setup.call("configure_save_mode", save_mode, save_dir_override):
 			get_tree().quit(1)
 			return
 	_directory = bridge.path_join("events")

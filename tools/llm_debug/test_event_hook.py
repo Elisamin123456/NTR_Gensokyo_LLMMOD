@@ -60,7 +60,7 @@ class EventHookTests(unittest.TestCase):
                 self.assertIn("llm_debug/log_view_hook.gd", pack.namelist())
                 self.assertIn("llm_debug/save_hook.gd", pack.namelist())
                 self.assertNotIn("override.cfg", pack.namelist())
-            self.assertEqual(report["instrumentation_files"], 4)
+            self.assertEqual(report["instrumentation_files"], 5)
             self.assertEqual((root / "project.binary").read_bytes(), original)
 
     def test_missing_numbers_do_not_invent_a_zero_baseline(self):
