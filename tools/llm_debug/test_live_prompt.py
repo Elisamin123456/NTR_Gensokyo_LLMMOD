@@ -1,6 +1,7 @@
 """Verify the file-backed path used by the Debugger's Hook poll."""
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from .api_client import APIError, write_json
+from .api_client import APIClient, APIError, APISettings, write_json
 from .api_settings import SettingsBridge
 from .app import Debugger, publish_turn
 from .debug_workspace import DebugWorkspace
@@ -529,17 +530,210 @@ class CustomSyncTests(unittest.TestCase):
         self.assertEqual(self.scheduler.custom_values("rival")["bio"], DEFAULT_CONFIG["characters"]["rival"]["bio"])
 
 
+class TokenRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.scheduler = SavePromptScheduler(self.root, "game", catalog=HERO_CATALOG)
+        self.hook = EventHookReader(self.root / "events")
+        self.bridge = SettingsBridge(self.root / "settings.json")
+        self.addCleanup(self.bridge.pool.shutdown)
+        self.debugger = Debugger.__new__(Debugger)
+        self.debugger.scheduler, self.debugger.hook = self.scheduler, self.hook
+        self.primary = APISettings("https://primary.invalid/v1", "main-key", "main", True, ("main", "shared"))
+
+    def test_legacy_config_fallback_and_independent_interface_require_the_correct_model(self):
+        write_json(self.bridge.path, {"address": self.primary.address, "api_key": "main-key",
+                                      "model": "main", "call_api": True, "models": ["main", "shared"]})
+        settings = self.bridge.settings()
+        self.assertEqual(settings, self.primary)
+        self.assertEqual(settings.for_secondary(), self.primary)
+        shared = self.bridge.update(secondary_address="  ", secondary_api_key="unused", secondary_model=" shared ")
+        self.assertEqual((shared.for_secondary().address, shared.for_secondary().api_key, shared.for_secondary().model),
+                         (self.primary.address, "main-key", "shared"))
+        with patch.object(APIClient, "_request", return_value={"choices": [{"message": {"content": "收到"}}]}) as request:
+            APIClient(settings).secondary_client().chat([])
+            self.assertEqual(request.call_args.args[1]["model"], "main")
+        independent = self.bridge.update(secondary_address=" https://background.invalid/v2 ", secondary_api_key="",
+                                         secondary_model="", secondary_models=("worker",))
+        self.assertEqual(self.bridge.settings(), independent)
+        self.assertEqual(independent.for_secondary().api_key, "")
+        with patch.object(APIClient, "_request") as request:
+            with self.assertRaisesRegex(APIError, "请在 LLM API 设置中为次要接口选择模型"):
+                APIClient(independent).secondary_client().chat([])
+            request.assert_not_called()
+
+    def test_secondary_settings_operations_discover_select_and_test_without_exposing_keys(self):
+        self.primary.save(self.bridge.path)
+        self.hook.directory.mkdir()
+        opener = Mock()
+        opener.open.side_effect = [
+            BytesIO(b'{"data":[{"id":"worker"}]}'),
+            BytesIO(b'{"choices":[{"message":{"content":"OK"}}]}'),
+            BytesIO(b'{"data":[{"id":"main"},{"id":"shared"}]}'),
+            BytesIO(b'{"choices":[{"message":{"content":"OK"}}]}'),
+        ]
+
+        def game_request(token, operation, **fields):
+            write_json(self.hook.directory / "api_settings_request.json", {"operation": operation, "id": token, **fields})
+            self.bridge.poll_game(self.hook, self.scheduler)
+            if self.bridge.game_request:
+                self.bridge.game_request[-1].result(timeout=3)
+                self.bridge.poll_game(self.hook, self.scheduler)
+            return json.loads((self.hook.directory / f"api_settings_{token}.json").read_bytes())
+
+        address = "https://background.invalid/v2"
+        with patch("tools.llm_debug.api_client.build_opener", return_value=opener):
+            connected = game_request("1", "secondary_connect", address=address, api_key="worker-key", model="")
+            self.assertEqual(connected["settings"], {
+                "address": self.primary.address, "has_key": True, "model": "main", "models": ["main", "shared"],
+                "secondary_address": address, "secondary_has_key": True, "secondary_model": "",
+                "secondary_models": ["worker"],
+            })
+            selected = game_request("2", "secondary_select", model="worker")
+            self.assertEqual(selected["settings"]["secondary_model"], "worker")
+            tested = game_request("3", "secondary_test", address=address, api_key="", model="worker", message="测试")
+            self.assertEqual(tested, {"message": "OK"})
+            form = {"address": "", "api_key": "", "model": "", "message": "测试"}
+            future = self.bridge.remote("secondary_connect", form)
+            _, shared = self.bridge.finish("secondary_connect", future)
+            self.assertEqual(shared.secondary_model, "")
+            self.assertEqual(shared.secondary_models, ("main", "shared"))
+            self.assertEqual(self.bridge.select_model("shared", secondary=True).secondary_model, "shared")
+            self.assertEqual(self.bridge.select_model("", secondary=True).secondary_model, "")
+            self.assertEqual(self.bridge.finish("secondary_test", self.bridge.remote("secondary_test", form)), ("OK", None))
+        requests = [item.args[0] for item in opener.open.call_args_list]
+        self.assertEqual([(req.full_url, req.get_header("Authorization")) for req in requests], [
+            (address + "/models", "Bearer worker-key"), (address + "/chat/completions", "Bearer worker-key"),
+            (self.primary.address + "/models", "Bearer main-key"),
+            (self.primary.address + "/chat/completions", "Bearer main-key"),
+        ])
+        self.assertEqual([json.loads(req.data)["model"] for req in (requests[1], requests[3])], ["worker", "main"])
+        self.assertEqual(self.bridge.settings().api_key, "main-key")
+
+    def test_foreground_retries_and_regeneration_with_usage_and_live_bridge_publication(self):
+        write_json(self.scheduler.persona_store.path, {"auto_retry_on_error": True})
+        record = heroine_record()
+        record.update(player_input="继续", replace_requested=True)
+        client = self.debugger.api_client(self.primary)
+        reply = {"choices": [{"message": {"content": "继续聊吧。"}}]}
+        client._request = Mock(side_effect=[
+            {"choices": [], "usage": {"total_tokens": 4}},
+            APIError("不支持结构化输出", 400),
+            {**reply, "usage": {"prompt_tokens": 7, "completion_tokens": 3}},
+            {**reply, "usage": {"total_tokens": 0}}, reply,
+        ])
+        turn = self.scheduler.capture(record, enabled=True, raw_input=record["player_input"], api_client=client)
+        self.assertEqual(turn.result["token_usage"]["last_action_tokens"], 14)
+        self.assertNotIn("response_format", client._request.call_args.args[1])
+        self.assertTrue(all(call.args[1]["model"] == "main" for call in client._request.call_args_list))
+        request = {"event_id": record["event_id"], "attempt": 1}
+        self.assertEqual(self.scheduler.regenerate(record, turn, request, api_client=client)
+                         .result["token_usage"]["last_action_tokens"], 0)
+        result = self.scheduler.regenerate(record, turn, {**request, "attempt": 2}, api_client=client).result
+        usage = {"last_action_tokens": None, "total_tokens": 14, "primary_tokens": 14, "secondary_tokens": 0,
+                 "last_background_tokens": None}
+        self.assertEqual(result["token_usage"], usage)
+        self.assertEqual(json.loads((self.scheduler.session_dir / "latest_result.json").read_bytes())["token_usage"], usage)
+        self.debugger.refresh_token_usage()  # The native verifier constructs Debugger without Tk widgets.
+        self.assertEqual(json.loads((self.hook.directory / "token_usage.json").read_bytes()), usage)
+        self.debugger.token_label_var = Mock()
+        self.debugger.refresh_token_usage()
+        self.debugger.token_label_var.set.assert_called_once_with(
+            "本次行动：-- tokens  |  累计总消耗：14 tokens（主：14 / 次：0）")
+
+    def test_secondary_routes_background_daily_merge_and_both_rival_entries(self):
+        self.primary.save(self.bridge.path)
+        settings = self.bridge.update(secondary_address="https://background.invalid/v2", secondary_api_key="worker-key",
+                                      secondary_model="worker")
+        client = self.debugger.api_client(settings)
+        record = heroine_record()
+        record.update(player_input="你好", replace_requested=True)
+        captured = []
+
+        def serve(req, **_kwargs):
+            payload = json.loads(req.data)
+            schema = payload.get("response_format", {}).get("json_schema")
+            kind = schema["name"] if schema else "long_term_merge"
+            captured.append((kind, req.full_url, req.get_header("Authorization"), payload["model"]))
+            if kind == "roleplay_log":
+                content = "我们再聊一会儿。"
+            elif schema:
+                content = compact_json({key: "一条记录" for key in schema["schema"]["properties"]})
+            else:
+                content = "长期记忆已更新"
+            return BytesIO(compact_json({"choices": [{"message": {"content": content}}],
+                                        "usage": {"total_tokens": 5}}).encode("utf-8"))
+
+        opener = Mock()
+        opener.open.side_effect = serve
+        with patch("tools.llm_debug.api_client.build_opener", return_value=opener):
+            turn = self.scheduler.capture(record, enabled=True, raw_input=record["player_input"], api_client=client)
+            self.assertEqual(turn.result["token_usage"]["last_action_tokens"], 5)
+            self.scheduler.acknowledge(record["event_id"], [record["log_segments"][0]["source_log_id"]])
+            activity = {"actors": ["rival"], "day": 2, "time": "中午", "place": "客厅",
+                        "summary": "整理书架", "kind": "rival_action", "important": True}
+            self.assertEqual(self.scheduler.enrich_background_batch([activity], client), "")
+            next_day = {**record, "sequence": 11, "event_id": "run:11", "state_after": {**record["state_after"], "day": 3},
+                        "event": {"kind": "next", "id": "early", "entity_id": ""}, "log_segments": [],
+                        "action_parameters": {}, "replace_requested": False}
+            daily = self.scheduler.capture(next_day, api_client=client)
+            self.assertNotIn("memory_summary_error", daily.result)
+            self.assertEqual(daily.result["token_usage"]["last_action_tokens"], 5)
+            self.assertEqual(self.scheduler.character_memory.get_long_term("rival"), "长期记忆已更新")
+            workspace = DebugWorkspace.__new__(DebugWorkspace)
+            workspace._get_api, workspace._get_scheduler = lambda: self.bridge, lambda: self.scheduler
+            workspace._get_rival_context = lambda: {"性格": "温柔"}
+            workspace.status_var, workspace.ai_rival_btn, workspace.after = Mock(), Mock(), Mock()
+            workspace.generate_rival_ai()
+            self.assertEqual(workspace._gen_future.result(timeout=3)["bio"], "一条记录")
+            write_json(self.hook.directory / "api_settings_request.json", {
+                "operation": "custom_generate_rival", "id": "1", "actor": "rival"})
+            self.bridge.poll_game(self.hook, self.scheduler)
+            self.bridge.game_request[-1].result(timeout=3)
+            self.bridge.poll_game(self.hook, self.scheduler)
+            self.assertEqual(json.loads((self.hook.directory / "api_settings_1.json").read_bytes())["generated"]["bio"],
+                             "一条记录")
+        kinds = [entry[0] for entry in captured]
+        self.assertEqual(kinds[:3], ["roleplay_log", "background_memory", "daily_memory"])
+        self.assertIn("long_term_merge", kinds)
+        self.assertEqual(kinds[-2:], ["rival_persona", "rival_persona"])
+        self.assertEqual(captured[0][1:], (self.primary.address + "/chat/completions", "Bearer main-key", "main"))
+        self.assertTrue(all(entry[1:] == (settings.secondary_address + "/chat/completions", "Bearer worker-key", "worker")
+                            for entry in captured[1:]))
+        self.assertEqual(self.scheduler.token_usage(), {
+            "last_action_tokens": 5, "total_tokens": len(captured) * 5, "primary_tokens": 5,
+            "secondary_tokens": (len(captured) - 1) * 5, "last_background_tokens": 5,
+        })
+
+    def test_usage_updates_are_thread_safe_and_do_not_mix_action_and_background(self):
+        def record(role, scope):
+            for _ in range(500):
+                self.scheduler.record_usage({"role": role, "total_tokens": 1}, action_scope=scope)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            work = [pool.submit(record, role, scope)
+                    for role, scope in [("primary", "foreground"), ("secondary", "background")] * 2]
+            for pending in work:
+                pending.result()
+        self.assertEqual(self.scheduler.token_usage(), {
+            "last_action_tokens": 1000, "total_tokens": 2000, "primary_tokens": 1000,
+            "secondary_tokens": 1000, "last_background_tokens": 1,
+        })
+
+
 class GodotHookTests(unittest.TestCase):
     def test_headless_authored_hooks_retry_failures_and_edit_rival_memory(self):
         source = Path(__file__).parent
-        bundled = sorted(source.glob(".local/runtime/godot-*/*_console.exe"))
-        executable = shutil.which("godot4") or shutil.which("godot") or (bundled[-1] if bundled else None)
+        bundled = sorted(source.glob(".local/runtime/godot-4.7.2/*_console.exe"))
+        executable = bundled[-1] if bundled else shutil.which("godot4") or shutil.which("godot")
         if executable is None:
             self.skipTest("Godot executable is unavailable")
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "project.godot").write_text('config_version=5\n[application]\nconfig/name="LLM Hook Test"\n',
-                                               encoding="utf-8")
+            (root / "project.godot").write_text(
+                'config_version=5\n[application]\nconfig/name="LLM Hook Test"\n'
+                '[display]\nwindow/size/viewport_width=640\nwindow/size/viewport_height=480\n'
+                'window/stretch/mode="canvas_items"\n', encoding="utf-8")
             for name in ("log_view_hook.gd", "api_settings_hook.gd", "event_observer.gd", "save_hook.gd"):
                 shutil.copyfile(source / "runtime_support" / name, root / name)
             (root / "harness.gd").write_text(GODOT_HOOK_HARNESS, encoding="utf-8")
@@ -549,6 +743,8 @@ class GodotHookTests(unittest.TestCase):
                                     cwd=root, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
+            if bundled:
+                self.assertIn("Godot Engine v4.7.2", output)
             self.assertIn("LLM_HOOK_TEST_PASSED", output)
             self.assertNotIn("SCRIPT ERROR", output)
 
@@ -604,6 +800,30 @@ func _run() -> void:
 	hook._regenerate = func(request): observed.merge(request, true)
 	write(directory.path_join("log_mode.json"), {"enabled": true, "call_api": true})
 	hook.tick(func(): pass)
+	await process_frame
+	await process_frame
+	var view := get_root().get_visible_rect()
+	var token_panel := hook._token_bar.get_child(0) as PanelContainer
+	var bounds := token_panel.get_global_rect()
+	check(hook.snapshot().token_bar_visible and hook.snapshot().token_bar_text == "本次行动：-- | 累计总消耗：0 tokens",
+		"initial token bar")
+	check(is_equal_approx(bounds.get_center().x, view.get_center().x) or absf(bounds.get_center().x - view.get_center().x) < 1.0,
+		"token capsule %s centered in viewport %s" % [bounds, view])
+	check(is_equal_approx(bounds.end.y, view.end.y - 4.0), "token capsule at window bottom")
+	check(hook._token_bar.mouse_filter == Control.MOUSE_FILTER_IGNORE and token_panel.mouse_filter == Control.MOUSE_FILTER_IGNORE
+		and hook._token_label.mouse_filter == Control.MOUSE_FILTER_IGNORE, "token overlay does not handle mouse clicks")
+	var token_file := directory.path_join("token_usage.json")
+	write(token_file, {"last_action_tokens": 0, "total_tokens": 12, "primary_tokens": 0, "secondary_tokens": 12})
+	hook.tick(func(): pass)
+	check(hook.snapshot().token_bar_text == "本次行动：0 tokens | 累计总消耗：12 tokens", "zero is a reported action count")
+	write(token_file, {"last_action_tokens": null, "total_tokens": 17})
+	hook.tick(func(): pass)
+	check(hook.snapshot().token_bar_text == "本次行动：-- | 累计总消耗：17 tokens", "missing action usage with known cumulative total")
+	write(directory.path_join("log_mode.json"), {"enabled": false})
+	hook.tick(func(): pass)
+	check(not hook.snapshot().token_bar_visible, "token overlay hidden with Mod off")
+	write(directory.path_join("log_mode.json"), {"enabled": true, "call_api": true})
+	hook.tick(func(): pass)
 
 	var event_id := "run:1"
 	var pending := {"event_id": event_id, "sequence": 1, "day": 1, "attempt": 0, "sources": [],
@@ -648,12 +868,46 @@ func _run() -> void:
 	var page := VBoxContainer.new()
 	root.add_child(page)
 	settings._api_page = page
+	settings._build_api(page)
+	var request_path := directory.path_join("api_settings_request.json")
+	var scroll := page.get_node("LLMAPISettingsScroll") as ScrollContainer
+	check(scroll != null and scroll.follow_focus, "scrollable LLM API settings")
+	check(settings._address.name == "Endpoint" and settings._key.name == "APIKey" and settings._key.secret
+		and settings._test.name == "TestMessage", "legacy API field names")
+	check(settings._secondary_key.secret and settings._secondary_model.get_item_text(0) == "跟随主模型", "secondary secret and fallback")
+	var connect_secondary := page.find_child("SecondaryConnect", true, false) as Button
+	var test_secondary := page.find_child("SecondaryTest", true, false) as Button
+	settings._request("status")
+	var api_data := {"address": "https://primary.invalid/v1", "model": "main", "models": ["main"],
+		"has_key": true, "secondary_address": "https://secondary.invalid/v2", "secondary_has_key": true,
+		"secondary_model": "worker", "secondary_models": ["worker", "alternate"]}
+	reply_to(settings, request_path, {"settings": api_data})
+	check(settings._address.text == api_data.address and settings._model.get_item_text(0) == "main",
+		"primary settings readback")
+	check(settings._secondary_address.text == api_data.secondary_address and settings._secondary_key.text.is_empty()
+		and not settings._secondary_key.placeholder_text.is_empty() and settings._secondary_model.selected == 1,
+		"secondary settings readback")
+	settings._secondary_key.text = "worker-key"
+	connect_secondary.pressed.emit()
+	var request := reply_to(settings, request_path, {"settings": api_data})
+	check(request.operation == "secondary_connect" and request.address == api_data.secondary_address
+		and request.api_key == "worker-key", "secondary connect protocol")
+	settings._secondary_model.select(0)
+	settings._secondary_model.item_selected.emit(0)
+	api_data.secondary_model = ""
+	request = reply_to(settings, request_path, {"settings": api_data})
+	check(request.operation == "secondary_select" and request.model == "", "secondary fallback selection")
+	settings._secondary_model.select(2)
+	settings._secondary_test.text = "测试次要模型"
+	test_secondary.pressed.emit()
+	request = reply_to(settings, request_path, {"message": "连接成功"})
+	check(request.operation == "secondary_test" and request.model == "alternate"
+		and request.message == "测试次要模型" and settings._feedback.text == "连接成功", "secondary test protocol")
 	settings._build_custom(page)
 	settings._custom_tabs.current_tab = 5
 	settings._custom_request("custom_status")
 	check(settings._custom_tabs.get_tab_title(5) == "对手", "rival settings tab")
-	var request_path := directory.path_join("api_settings_request.json")
-	var request: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(request_path))
+	request = JSON.parse_string(FileAccess.get_file_as_string(request_path))
 	check(request.actor == "rival" and request.operation == "custom_status", "rival status request")
 	DirAccess.remove_absolute(request_path)
 	write(directory.path_join("api_settings_%s.json" % request.id), {"custom": {

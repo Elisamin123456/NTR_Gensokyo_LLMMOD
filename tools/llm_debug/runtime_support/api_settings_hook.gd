@@ -29,6 +29,10 @@ var _address: LineEdit
 var _key: LineEdit
 var _model: OptionButton
 var _test: LineEdit
+var _secondary_address: LineEdit
+var _secondary_key: LineEdit
+var _secondary_model: OptionButton
+var _secondary_test: LineEdit
 var _feedback: Label
 var _pending := ""
 var _syncing := false
@@ -69,7 +73,21 @@ func _add_page(options: Control, id: String, node_name: String, caption: String)
 	buttons[id] = button
 	return page
 
-func _build_api(content: VBoxContainer) -> void:
+func _build_api(page: VBoxContainer) -> void:
+	page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var scroll := ScrollContainer.new()
+	scroll.name = "LLMAPISettingsScroll"
+	scroll.custom_minimum_size.y = 290
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
+	page.add_child(scroll)
+	var content := VBoxContainer.new()
+	content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(content)
+	var primary_title := Label.new()
+	primary_title.text = "主模型（前台对话）"
+	content.add_child(primary_title)
 	_address = _field(content, "接口地址", "https://接口地址/v1")
 	_key = _field(content, "API Key", "")
 	_key.secret = true
@@ -85,9 +103,35 @@ func _build_api(content: VBoxContainer) -> void:
 	send.text = "发送测试"
 	content.add_child(send)
 	send.pressed.connect(_request.bind("test"))
+
+	content.add_child(HSeparator.new())
+	var secondary_title := Label.new()
+	secondary_title.text = "次要模型（后台 / 总结，留空复用主接口）"
+	secondary_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	content.add_child(secondary_title)
+	_secondary_address = _field(content, "次要接口地址", "留空复用主接口", "SecondaryEndpoint")
+	_secondary_key = _field(content, "次要 API Key", "", "SecondaryAPIKey")
+	_secondary_key.secret = true
+	_secondary_model = OptionButton.new()
+	_secondary_model.name = "SecondaryModel"
+	_secondary_model.add_item("跟随主模型")
+	_row(content, "次要模型", _secondary_model)
+	_secondary_model.item_selected.connect(func(_index): _request("secondary_select"))
+	var secondary_connect := Button.new()
+	secondary_connect.name = "SecondaryConnect"
+	secondary_connect.text = "连接并获取次要模型"
+	content.add_child(secondary_connect)
+	secondary_connect.pressed.connect(_request.bind("secondary_connect"))
+	_secondary_test = _field(content, "次要测试对话", "输入一条测试消息", "SecondaryTestMessage")
+	var secondary_send := Button.new()
+	secondary_send.name = "SecondaryTest"
+	secondary_send.text = "测试次要模型"
+	content.add_child(secondary_send)
+	secondary_send.pressed.connect(_request.bind("secondary_test"))
+
 	_feedback = Label.new()
 	_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	content.add_child(_feedback)
+	page.add_child(_feedback)
 
 func _build_custom(content: VBoxContainer) -> void:
 	_forms.clear()
@@ -182,9 +226,9 @@ func _row(parent: Container, caption: String, field: Control) -> void:
 	row.add_child(field)
 	parent.add_child(row)
 
-func _field(parent: Container, caption: String, placeholder: String) -> LineEdit:
+func _field(parent: Container, caption: String, placeholder: String, node_name: String = "") -> LineEdit:
 	var field := LineEdit.new()
-	field.name = {"接口地址": "Endpoint", "API Key": "APIKey", "测试对话": "TestMessage"}[caption]
+	field.name = {"接口地址": "Endpoint", "API Key": "APIKey", "测试对话": "TestMessage"}[caption] if node_name.is_empty() else node_name
 	field.placeholder_text = placeholder
 	_row(parent, caption, field)
 	return field
@@ -192,10 +236,15 @@ func _field(parent: Container, caption: String, placeholder: String) -> LineEdit
 func _request(operation: String) -> void:
 	if _syncing or not _pending.is_empty():
 		return
-	var model := "" if _model.selected < 0 else _model.get_item_text(_model.selected)
-	var request := {"operation": operation, "address": _address.text,
-		"api_key": _key.text if operation == "connect" or operation == "test" else "",
-		"model": model, "message": _test.text if operation == "test" else ""}
+	var secondary := operation.begins_with("secondary_")
+	var picker := _secondary_model if secondary else _model
+	var model := "" if picker.selected < (1 if secondary else 0) else picker.get_item_text(picker.selected)
+	var request := {"operation": operation, "address": _secondary_address.text if secondary else _address.text,
+		"api_key": "", "model": model, "message": ""}
+	if operation in ["connect", "test", "secondary_connect", "secondary_test"]:
+		request.api_key = _secondary_key.text if secondary else _key.text
+	if operation in ["test", "secondary_test"]:
+		request.message = _secondary_test.text if secondary else _test.text
 	_send(request)
 
 func _custom_request(operation: String) -> void:
@@ -371,12 +420,29 @@ func poll() -> void:
 	if settings.is_empty():
 		return
 	_syncing = true
-	_address.text = settings.address
-	_key.clear()
-	_key.placeholder_text = "已保存，留空沿用" if settings.has_key else ""
-	_model.clear()
-	for model in settings.models:
-		_model.add_item(model)
-		if model == settings.model:
-			_model.select(_model.item_count - 1)
+	if _pending_operation in ["status", "connect", "select"]:
+		_address.text = settings.address
+		_key.clear()
+		_key.placeholder_text = "已保存，留空沿用" if settings.has_key else ""
+		_model.clear()
+		for model in settings.models:
+			_model.add_item(model)
+			if model == settings.model:
+				_model.select(_model.item_count - 1)
+	if _pending_operation in ["status", "secondary_connect", "secondary_select"]:
+		_secondary_address.text = settings.get("secondary_address", "")
+		_secondary_key.clear()
+		_secondary_key.placeholder_text = "已保存，留空沿用" if settings.get("secondary_has_key", false) else ""
+		_secondary_model.clear()
+		_secondary_model.add_item("跟随主模型")
+		var models: Array = settings.get("secondary_models", [])
+		if models.is_empty() and _secondary_address.text.strip_edges().is_empty():
+			models = settings.models
+		var selected: String = settings.get("secondary_model", "")
+		if not selected.is_empty() and not models.has(selected):
+			models = models + [selected]
+		for model in models:
+			_secondary_model.add_item(model)
+			if model == selected:
+				_secondary_model.select(_secondary_model.item_count - 1)
 	_syncing = false

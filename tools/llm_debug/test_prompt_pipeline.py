@@ -204,6 +204,25 @@ class APIParsingTests(unittest.TestCase):
                 self.client._request = Mock(side_effect=APIError(f"HTTP {status}", status))
                 self.client.reply(self.event, "prompt", ())
 
+    def test_chat_usage_reports_server_counts_and_keeps_unknown_counts_unknown(self):
+        on_usage = Mock()
+        client = APIClient(self.client.settings, on_usage=on_usage)
+        reply = {"choices": [{"message": {"content": "收到"}}]}
+        client._request = Mock(side_effect=[
+            {**reply, "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 9}},
+            {**reply, "usage": {"prompt_tokens": 0, "completion_tokens": 0}},
+            {**reply, "usage": {"prompt_tokens": "2", "completion_tokens": True}},
+            reply,
+        ])
+        for expected in ((2, 3, 9), (0, 0, 0), (None, None, None)):
+            self.assertEqual(client.chat([]), "收到")
+            usage = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), expected))
+            self.assertEqual(client.last_usage, {"role": "primary", "model": "local", **usage})
+            self.assertEqual(on_usage.call_args.args[0], client.last_usage)
+        self.assertEqual(client.chat([]), "收到")
+        self.assertIsNone(client.last_usage)
+        self.assertEqual(on_usage.call_count, 3)
+
     def test_json_error_and_multi_speaker_alignment_do_not_misattribute(self):
         self.client.chat = Mock(return_value='{"error": "server busy"}')
         with self.assertRaisesRegex(APIError, "server busy"):

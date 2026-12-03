@@ -122,6 +122,12 @@ class LiveTurn:
     result: dict
 
 
+def _secondary_client(api_client):
+    # A bare Mock creates arbitrary attributes on access.
+    factory = getattr(api_client, "secondary_client", None) if "secondary_client" in dir(api_client) else None
+    return factory() if callable(factory) else api_client
+
+
 class SavePromptScheduler:
     def __init__(self, root, save_id, *, catalog=None, locale="zh_CN", model=None, allow_mock=False):
         self.save_id = save_id
@@ -134,8 +140,62 @@ class SavePromptScheduler:
         self.persona_store = PersonaStore(self.directory / "debug_config.json")
         self.pending_background = []
         self._background_lock = Lock()
+        self._token_lock = Lock()
+        self._token_path = self.directory / "token_usage.json"
+        self.token_stats = self._load_token_stats()
         self.active_presets: dict[str, str] = {}
         self.start_session()
+
+    def _load_token_stats(self) -> dict:
+        defaults = {"last_action_tokens": None, "total_tokens": 0, "primary_tokens": 0,
+                    "secondary_tokens": 0, "last_background_tokens": None}
+        if not self._token_path.is_file():
+            return defaults
+        try:
+            saved = _read(self._token_path)
+        except (OSError, ValueError):
+            return defaults
+        if not isinstance(saved, dict):
+            return defaults
+        for key in ("total_tokens", "primary_tokens", "secondary_tokens"):
+            if type(saved.get(key)) is int and saved[key] >= 0:
+                defaults[key] = saved[key]
+        for key in ("last_action_tokens", "last_background_tokens"):
+            if type(saved.get(key)) is int and saved[key] >= 0:
+                defaults[key] = saved[key]
+        return defaults
+
+    def _save_token_stats(self):
+        try:
+            self._token_path.parent.mkdir(parents=True, exist_ok=True)
+            _replace_text(self._token_path, compact_json(self.token_stats))
+        except OSError:
+            pass
+
+    def _begin_action(self):
+        with self._token_lock:
+            self.token_stats["last_action_tokens"] = None
+
+    def record_usage(self, usage: dict, *, action_scope: str = "background"):
+        total = usage.get("total_tokens")
+        if type(total) is not int:
+            return
+        with self._token_lock:
+            disk = self._load_token_stats()
+            for key in ("total_tokens", "primary_tokens", "secondary_tokens"):
+                self.token_stats[key] = max(self.token_stats[key], disk[key])
+            self.token_stats["total_tokens"] += total
+            role = "secondary" if usage.get("role") == "secondary" else "primary"
+            self.token_stats[f"{role}_tokens"] += total
+            if action_scope == "background":
+                self.token_stats["last_background_tokens"] = total
+            else:
+                self.token_stats["last_action_tokens"] = (self.token_stats["last_action_tokens"] or 0) + total
+            self._save_token_stats()
+
+    def token_usage(self) -> dict:
+        with self._token_lock:
+            return dict(self.token_stats)
 
     def start_session(self):
         self._hook = None
@@ -325,6 +385,7 @@ class SavePromptScheduler:
         return self.character_memory.due(self.completed_days(record), excluded)
 
     def summarize_days(self, api_client):
+        api_client = _secondary_client(api_client)
         failures = []
         names = self._character_names()
         prompts = self.persona_store.load()["system_prompts"]
@@ -338,6 +399,8 @@ class SavePromptScheduler:
                 self.character_memory.summarize_day(day, actors, names, api_client.summarize_day,
                                                     prompts["daily_summary"], merge, prompts["long_term_merge"])
             except (OSError, ValueError) as exc:
+                if "选择模型" in str(exc):
+                    self.summary_attempted.discard(day)
                 failures.append(f"第{day}天：{exc}")
         return "\n".join(failures)
 
@@ -451,13 +514,16 @@ class SavePromptScheduler:
                                         long_term, summaries_text, today_text)
 
     def capture(self, record, *, enabled=False, raw_input="", api_client=None):
+        active = enabled and bool(raw_input.strip())
+        if active or record.get("replace_requested") or record.get("action_parameters", {}).get("source") in (
+                "CommandBar.command_pressed", "SexScene"):
+            self._begin_action()
         parts = split_event(record)
         with self._background_lock:
             self._update_active_presets(record["state_after"])
             presets = self.active_presets
             self.day = int(record["state_after"].get("day", self.day))
         self.closed_through = max(self.closed_through, self.completed_days(record))
-        active = enabled and bool(raw_input.strip())
         event = interpret_hook(parts, self.catalog, replace_log=active)
         event_id = event.event["event_id"]
         generated = hook_blocks(event, raw_input)
@@ -495,6 +561,7 @@ class SavePromptScheduler:
             return events
 
     def enrich_background_batch(self, events, api_client) -> str:
+        api_client = _secondary_client(api_client)
         failures = []
         batch_epoch = self.memory_epoch
         for activity in events:
@@ -554,6 +621,7 @@ class SavePromptScheduler:
                 **self.custom_prompt.around(event)}
 
     def regenerate(self, record, previous, request, *, enabled=True, api_client=None):
+        self._begin_action()
         self.discard_reply(request["event_id"])
         parts = previous.parts if isinstance(previous, LiveTurn) else split_event(record)
         event = interpret_hook(parts, self.catalog, replace_log=True)
@@ -612,7 +680,7 @@ class SavePromptScheduler:
         if summary_error:
             result["memory_summary_error"] = summary_error
         result = {"save_id": self.save_id, "event_id": event_id, "mod_enabled": bool(response),
-                  "api": active and api_client is not None, **result}
+                  "api": active and api_client is not None, **result, "token_usage": self.token_usage()}
         if attempt:
             result["attempt"] = attempt
         _replace_text(self.session_dir / "latest_result.json", compact_json(result))

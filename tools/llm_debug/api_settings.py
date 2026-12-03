@@ -10,6 +10,8 @@ from .api_client import API_PATH, APIClient, APISettings
 
 
 CUSTOM_OPERATIONS = ("custom_status", "custom_save", "custom_reset", "custom_generate_rival")
+REMOTE_OPERATIONS = ("connect", "test", "secondary_connect", "secondary_test")
+FOLLOW_PRIMARY = "跟随主模型"
 
 
 class SettingsBridge:
@@ -26,16 +28,36 @@ class SettingsBridge:
         settings.save(self.path)
         return settings
 
-    def form_settings(self, form):
+    def form_settings(self, form, *, secondary=False):
         current = self.settings()
+        if secondary:
+            address = form.get("secondary_address", form.get("address", "")).strip()
+            key = form.get("secondary_api_key", form.get("api_key", "")).strip()
+            model = form.get("secondary_model", form.get("model", "")).strip()
+            same_address = address == current.secondary_address.strip()
+            return replace(current, secondary_address=address,
+                           secondary_api_key=(key or (current.secondary_api_key if same_address else "")) if address else "",
+                           secondary_model=model, secondary_models=current.secondary_models if same_address else ())
         address, key = form["address"].strip(), form["api_key"].strip()
         return replace(current, address=address, api_key=key or (current.api_key if address == current.address else ""),
                        model=form["model"], models=() if address != current.address else current.models)
 
+    def select_model(self, model, *, secondary=False):
+        settings = self.settings()
+        if secondary:
+            if model == "" or model in settings.for_secondary().models:
+                return self.update(secondary_model=model)
+        elif model in settings.models:
+            return self.update(model=model)
+        return settings
+
     def remote(self, operation, form):
-        settings = self.form_settings(form)
+        secondary = operation.startswith("secondary_")
+        settings = self.form_settings(form, secondary=secondary)
         client = APIClient(settings)
-        if operation == "connect":
+        if secondary:
+            client = client.secondary_client()
+        if operation in ("connect", "secondary_connect"):
             return self.pool.submit(client.connect)
         message = form["message"].strip()
         if not message:
@@ -45,16 +67,30 @@ class SettingsBridge:
     def finish(self, operation, future):
         result = future.result()
         if operation == "connect":
-            result = replace(result, call_api=True)
-            result.save(self.path)
+            current = self.settings()
+            models = current.secondary_models
+            sec_model = current.secondary_model
+            if not current.secondary_address.strip():
+                if result.address != current.address:
+                    models = ()
+                if sec_model and sec_model not in result.models:
+                    sec_model = ""
+            result = self.update(address=result.address, api_key=result.api_key, model=result.model,
+                                 models=result.models, call_api=True, secondary_model=sec_model,
+                                 secondary_models=models)
             return f"已连接，获取到 {len(result.models)} 个模型。", result
+        if operation == "secondary_connect":
+            model = result.secondary_model if result.secondary_model in result.models else ""
+            settings = self.update(secondary_address=result.secondary_address,
+                                   secondary_api_key=result.secondary_api_key,
+                                   secondary_model=model, secondary_models=result.models)
+            return f"次要接口已连接，获取到 {len(result.models)} 个模型。", settings
         return result, None
 
-    def generate_rival(self, context):
-        settings = self.settings()
-        if not settings.address.strip() or not settings.model.strip():
-            raise ValueError("请先在「API 设置」中连接并选择模型。")
-        return self.pool.submit(APIClient(settings).generate_rival_persona, context)
+    def generate_rival(self, context, *, on_usage=None):
+        client = APIClient(self.settings(), on_usage=on_usage).secondary_client()
+        client._validate_chat_settings()
+        return self.pool.submit(client.generate_rival_persona, context)
 
     def poll_game(self, hook, scheduler=None):
         if self.game_request:
@@ -93,7 +129,8 @@ class SettingsBridge:
                     if request["actor"] != "rival":
                         raise ValueError("仅对手页可生成对手人设")
                     context = request.get("rival_context") or {"性格": "温柔", "强度": "强", "真命": "未定", "目标": "未定"}
-                    self.game_request = (hook.directory, token, operation, self.generate_rival(context))
+                    future = self.generate_rival(context, on_usage=scheduler.record_usage)
+                    self.game_request = (hook.directory, token, operation, future)
                     return False
                 scheduler.sync_active_presets(hook)
                 if operation == "custom_save":
@@ -104,12 +141,15 @@ class SettingsBridge:
                     message, custom = "", scheduler.custom_values(request["actor"])
                 hook._write_json(f"api_settings_{token}.json", {"message": message, "custom": custom})
                 return operation != "custom_status"
-            if operation in ("connect", "test"):
+            if operation in REMOTE_OPERATIONS:
                 self.game_request = (hook.directory, token, operation, self.remote(operation, request))
                 return False
-            settings = self.settings()
-            if operation == "select" and request.get("model") in settings.models:
-                settings = self.update(model=request["model"])
+            if operation == "secondary_select":
+                settings = self.select_model(request.get("secondary_model", request.get("model")), secondary=True)
+            elif operation == "select":
+                settings = self.select_model(request.get("model"))
+            else:
+                settings = self.settings()
             self._respond(hook, token, "", settings)
         except (OSError, ValueError, KeyError) as exc:
             self._respond(hook, token, str(exc), None)
@@ -119,73 +159,95 @@ class SettingsBridge:
     def _respond(hook, token, message, settings):
         data = {"message": message}
         if settings is not None:
-            data["settings"] = {"address": settings.address, "model": settings.model, "models": settings.models,
-                                "has_key": bool(settings.api_key)}
+            data["settings"] = {
+                "address": settings.address, "model": settings.model, "models": settings.models,
+                "has_key": bool(settings.api_key), "secondary_address": settings.secondary_address,
+                "secondary_has_key": bool(settings.secondary_api_key), "secondary_model": settings.secondary_model,
+                "secondary_models": settings.secondary_models,
+            }
         hook._write_json(f"api_settings_{token}.json", data)
 
 
 def show_settings(root, bridge):
     dialog = tk.Toplevel(root)
     dialog.title("LLM API 设置")
-    dialog.columnconfigure(1, weight=1)
-    address, key, model, message, feedback = (tk.StringVar(master=dialog) for _ in range(5))
-    model_list = ttk.Combobox(dialog, textvariable=model, state="readonly")
-    fields = (("接口地址", ttk.Entry(dialog, textvariable=address, width=54)),
-              ("API Key", ttk.Entry(dialog, textvariable=key, show="*")),
-              ("模型", model_list),
-              ("测试对话", ttk.Entry(dialog, textvariable=message)))
-    for index, (label, widget) in enumerate(fields):
-        ttk.Label(dialog, text=label).grid(row=index, column=0, sticky="w", padx=8, pady=4)
-        widget.grid(row=index, column=1, columnspan=2, sticky="ew", padx=8, pady=4)
-
-    def populate(settings):
-        address.set(settings.address)
-        key.set("")
-        model_list.configure(values=settings.models)
-        model.set(settings.model)
-
     settings = bridge.settings()
-    populate(settings)
-    if settings.api_key:
-        feedback.set("API Key 已保存，留空沿用。")
 
-    def select(_event):
-        bridge.update(model=model.get())
+    def build_section(title, *, secondary=False):
+        frame = ttk.LabelFrame(dialog, text=title, padding=4)
+        frame.pack(fill="x", expand=True, padx=8, pady=6)
+        frame.columnconfigure(1, weight=1)
+        address, key, model, message, feedback = (tk.StringVar(master=dialog) for _ in range(5))
+        model_list = ttk.Combobox(frame, textvariable=model, state="readonly")
+        fields = (("接口地址", ttk.Entry(frame, textvariable=address, width=54)),
+                  ("API Key", ttk.Entry(frame, textvariable=key, show="*")),
+                  ("模型", model_list),
+                  ("测试对话", ttk.Entry(frame, textvariable=message)))
+        for index, (label, widget) in enumerate(fields):
+            ttk.Label(frame, text=label).grid(row=index, column=0, sticky="w", padx=8, pady=4)
+            widget.grid(row=index, column=1, columnspan=2, sticky="ew", padx=8, pady=4)
 
-    model_list.bind("<<ComboboxSelected>>", select)
+        def populate(saved):
+            address.set(saved.secondary_address if secondary else saved.address)
+            key.set("")
+            if secondary:
+                options = saved.for_secondary().models
+                model_list.configure(values=(FOLLOW_PRIMARY, *options))
+                model.set(saved.secondary_model or FOLLOW_PRIMARY)
+            else:
+                model_list.configure(values=saved.models)
+                model.set(saved.model)
 
-    def submit(operation):
-        try:
-            form = {name: value.get() for name, value in
-                    (("address", address), ("api_key", key), ("model", model), ("message", message))}
-            future = bridge.remote(operation, form)
-        except (OSError, ValueError) as exc:
-            feedback.set(str(exc))
-            return
-        feedback.set("正在处理…")
-        for button in buttons:
-            button.state(["disabled"])
+        def selected_model():
+            return "" if secondary and model_list.current() == 0 else model.get()
 
-        def receive():
-            if not future.done():
-                dialog.after(75, receive)
-                return
-            for button in buttons:
-                button.state(["!disabled"])
+        def select(_event):
             try:
-                text, settings = bridge.finish(operation, future)
-                if settings is not None:
-                    populate(settings)
-                feedback.set(text)
+                bridge.select_model(selected_model(), secondary=secondary)
             except (OSError, ValueError) as exc:
                 feedback.set(str(exc))
 
-        receive()
+        def submit(operation):
+            try:
+                form = {"address": address.get(), "api_key": key.get(), "model": selected_model(),
+                        "message": message.get()}
+                future = bridge.remote(operation, form)
+            except (OSError, ValueError) as exc:
+                feedback.set(str(exc))
+                return
+            feedback.set("正在处理…")
+            for button in buttons:
+                button.state(["disabled"])
 
-    buttons = [ttk.Button(dialog, text=label, command=lambda op=op: submit(op))
-               for label, op in (("连接并获取模型", "connect"), ("发送测试", "test"))]
-    for index, button in enumerate(buttons):
-        button.grid(row=4, column=index + 1, sticky="e", padx=8, pady=4)
-    ttk.Label(dialog, textvariable=feedback, wraplength=480).grid(row=5, column=0, columnspan=3,
-                                                                sticky="ew", padx=8, pady=8)
+            def receive():
+                if not future.done():
+                    dialog.after(75, receive)
+                    return
+                for button in buttons:
+                    button.state(["!disabled"])
+                try:
+                    text, saved = bridge.finish(operation, future)
+                    if saved is not None:
+                        populate(saved)
+                    feedback.set(text)
+                except (OSError, ValueError) as exc:
+                    feedback.set(str(exc))
+
+            receive()
+
+        prefix = "secondary_" if secondary else ""
+        buttons = [ttk.Button(frame, text=label, command=lambda op=op: submit(prefix + op))
+                   for label, op in (("连接并获取模型", "connect"), ("发送测试", "test"))]
+        for index, button in enumerate(buttons, 1):
+            button.grid(row=4, column=index, sticky="e", padx=8, pady=4)
+        ttk.Label(frame, textvariable=feedback, wraplength=480).grid(row=5, column=0, columnspan=3,
+                                                                  sticky="ew", padx=8, pady=8)
+        populate(settings)
+        model_list.bind("<<ComboboxSelected>>", select)
+        saved_key = settings.secondary_api_key if secondary else settings.api_key
+        if saved_key:
+            feedback.set("API Key 已保存，留空沿用。")
+
+    build_section("主模型（前台对话）")
+    build_section("次要模型（后台行动 / 日结 / 总结，留空复用主接口或主模型）", secondary=True)
     dialog.transient(root)

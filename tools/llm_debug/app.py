@@ -99,6 +99,11 @@ class Debugger:
         ttk.Label(toolbar, textvariable=self.active_save).pack(side="left", padx=5)
         ttk.Label(root, textvariable=self.status, padding=(10, 0, 10, 6)).pack(fill="x")
 
+        self.token_label_var = tk.StringVar(master=root)
+        self.token_bar = ttk.Frame(root, padding=(10, 4))
+        self.token_bar.pack(side="bottom", fill="x")
+        ttk.Label(self.token_bar, textvariable=self.token_label_var, anchor="center").pack(fill="x")
+
         layout = ttk.Panedwindow(root, orient="horizontal")
         layout.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         history = ttk.Frame(layout)
@@ -220,9 +225,11 @@ class Debugger:
             launch_profile = self.profile
             if launch_profile is not None:
                 env = dict(launch_profile.environment)
-                if self.share_original_save.get() and self._original_save_dir.is_dir():
+                share = getattr(self, "share_original_save", None)
+                if share is not None and share.get() and self._original_save_dir.is_dir():
                     env["LLM_MOD_SAVE_DIR"] = str(self._original_save_dir)
-                if self.allow_mock and self.debug_hypno.get():
+                debug_hypno = getattr(self, "debug_hypno", None)
+                if self.allow_mock and debug_hypno is not None and debug_hypno.get():
                     env["LLM_MOD_DEBUG_HYPNO"] = "1"
                 launch_profile = replace(launch_profile, environment=env)
             self.channel = start_test_game(launch_profile)
@@ -239,14 +246,43 @@ class Debugger:
         self.toggle_mod()
 
     def poll(self):
-        if self.hook:
-            try:
+        try:
+            if self.hook:
                 self.read_session()
-            except (OSError, ValueError) as exc:
-                self.status.set(f"读取 Hook 失败：{exc}")
+            else:
+                self.refresh_token_usage()
+        except (OSError, ValueError) as exc:
+            self.status.set(f"读取 Hook 失败：{exc}")
         self.root.after(350, self.poll)
 
+    def refresh_token_usage(self):
+        usage = self.scheduler.token_usage()
+        label = getattr(self, "token_label_var", None)
+        if label is not None:
+            action = usage["last_action_tokens"]
+            text = (f"本次行动：{action if action is not None else '--'} tokens  |  "
+                    f"累计总消耗：{usage['total_tokens']} tokens"
+                    f"（主：{usage['primary_tokens']} / 次：{usage['secondary_tokens']}）")
+            if label.get() != text:
+                label.set(text)
+        hook = getattr(self, "hook", None)
+        if hook is not None:
+            state = (hook.directory, usage)
+            if state != getattr(self, "_published_token_usage", None):
+                hook.publish_token_usage(usage)
+                self._published_token_usage = state
+
+    def api_client(self, settings):
+        scheduler = self.scheduler
+
+        def on_usage(usage):
+            scope = "background" if usage["role"] == "secondary" else "foreground"
+            scheduler.record_usage(usage, action_scope=scope)
+
+        return APIClient(settings, on_usage=on_usage)
+
     def read_session(self):
+        self.refresh_token_usage()
         settings = None
         call_api = False
         if self.api:
@@ -260,7 +296,7 @@ class Debugger:
                 bg_err = self._bg_work.result()
                 if bg_err:
                     self.status.set(f"后台记忆 API 提示：{bg_err}")
-                else:
+                elif getattr(self, "debug_workspace", None):
                     self.debug_workspace.refresh_memory_if_clean()
             except Exception as exc:
                 self.status.set(f"后台记忆生成失败：{exc}")
@@ -270,7 +306,7 @@ class Debugger:
                 daily_err = self._daily_work.result()
                 if daily_err:
                     self.status.set(f"每日总结提示：{daily_err}")
-                else:
+                elif getattr(self, "debug_workspace", None):
                     self.debug_workspace.refresh_memory_if_clean()
             except Exception as exc:
                 self.status.set(f"每日总结失败：{exc}")
@@ -315,7 +351,7 @@ class Debugger:
                                     turn = finished
                                 elif enabled and call_api:
                                     self._api_turn = self.api.pool.submit(self.scheduler.regenerate, original, previous,
-                                                                          record, api_client=APIClient(settings))
+                                                                          record, api_client=self.api_client(settings))
                                     self._deferred = records[index:]
                                     self.status.set("正在重新生成回复…")
                                     break
@@ -352,7 +388,7 @@ class Debugger:
                     elif (call_api and self.channel.process.poll() is None
                           and ((enabled and input_text.strip()) or self.scheduler.summary_due(record))):
                         self._api_turn = self.api.pool.submit(self.scheduler.capture, record, enabled=enabled,
-                                                              raw_input=input_text, api_client=APIClient(settings))
+                                                              raw_input=input_text, api_client=self.api_client(settings))
                         self._deferred = records[index:]
                         self.status.set("正在等待 API 回复…")
                         break
@@ -383,13 +419,13 @@ class Debugger:
         code = self.channel.process.poll()
         if (code is None and call_api and self._api_turn is None
                 and self._daily_work is None and self.scheduler.summary_due()):
-            self._daily_work = self.api.pool.submit(self.scheduler.summarize_days, APIClient(settings))
+            self._daily_work = self.api.pool.submit(self.scheduler.summarize_days, self.api_client(settings))
         if (code is None and call_api and self._api_turn is None and self._bg_work is None
                 and hasattr(self.scheduler, "drain_background_queue")):
             batch = self.scheduler.drain_background_queue()
             if batch:
                 self._bg_work = self.api.pool.submit(
-                    self.scheduler.enrich_background_batch, batch, APIClient(settings)
+                    self.scheduler.enrich_background_batch, batch, self.api_client(settings)
                 )
         if code is not None:
             self.launch_button.configure(text="启动测试游戏")

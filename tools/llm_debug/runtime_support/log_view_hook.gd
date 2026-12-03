@@ -3,6 +3,7 @@ extends RefCounted
 
 const WAIT_MSEC := 5000
 const API_WAIT_MSEC := 90000
+const EMPTY_TOKEN_TEXT := "本次行动：-- | 累计总消耗：0 tokens"
 
 var enabled := false
 var _call_api := false
@@ -18,6 +19,8 @@ var _directory: String
 var _overlay: Control
 var _label: RichTextLabel
 var _command_bar: Control
+var _token_bar: CenterContainer
+var _token_label: Label
 var _scene: Control
 var _scene_commands: Control
 var _scene_log: RichTextLabel
@@ -46,6 +49,51 @@ func _init(gs: Node, directory: String) -> void:
 	_gs = gs
 	_directory = directory
 	_sync_source()
+
+func _update_token_bar() -> void:
+	if not is_instance_valid(_token_bar):
+		var viewport := _gs.get_viewport()
+		if viewport == null or not enabled:
+			return
+		var layer := CanvasLayer.new()
+		layer.name = "LLMTokenLayer"
+		layer.layer = 20
+		viewport.add_child(layer)
+		_token_bar = CenterContainer.new()
+		_token_bar.name = "LLMTokenBar"
+		_token_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		layer.add_child(_token_bar)
+		_token_bar.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+		_token_bar.offset_bottom = -4
+		_token_bar.grow_vertical = Control.GROW_DIRECTION_BEGIN
+		var panel := PanelContainer.new()
+		panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var style := StyleBoxFlat.new()
+		style.bg_color = Color(0.06, 0.06, 0.08, 0.76)
+		style.set_corner_radius_all(12)
+		style.content_margin_left = 10
+		style.content_margin_right = 10
+		style.content_margin_top = 2
+		style.content_margin_bottom = 2
+		panel.add_theme_stylebox_override("panel", style)
+		_token_bar.add_child(panel)
+		_token_label = Label.new()
+		_token_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_token_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_token_label.add_theme_font_size_override("font_size", 14)
+		_token_label.text = EMPTY_TOKEN_TEXT
+		panel.add_child(_token_label)
+	_token_bar.visible = enabled
+	if not enabled:
+		return
+	var path := _directory.path_join("token_usage.json")
+	if not FileAccess.file_exists(path):
+		return
+	var usage = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if usage is Dictionary and (usage.get("total_tokens") is float or usage.get("total_tokens") is int):
+		var amount = usage.get("last_action_tokens")
+		var action := "%d tokens" % int(amount) if amount is float or amount is int else "--"
+		_token_label.text = "本次行动：%s | 累计总消耗：%d tokens" % [action, int(usage.total_tokens)]
 
 func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate: Callable) -> void:
 	_overlay = overlay
@@ -332,6 +380,7 @@ func tick(before_reply: Callable) -> Array:
 		_dirty = true
 	if is_instance_valid(input_row):
 		input_row.visible = enabled and (_scene_layout or _command_bar.is_visible_in_tree())
+	_update_token_bar()
 	for sequence in _waiting.keys():
 		var pending: Dictionary = _waiting[sequence]
 		var suffix := "" if pending.attempt == 0 else "-%d" % pending.attempt
@@ -462,13 +511,16 @@ func paint() -> void:
 	_painted = true
 
 func snapshot() -> Dictionary:
+	var tokens := {"token_bar_text": _token_label.text if is_instance_valid(_token_label) else EMPTY_TOKEN_TEXT,
+		"token_bar_visible": is_instance_valid(_token_bar) and _token_bar.is_visible_in_tree()}
 	if not is_instance_valid(_label):
-		return {}
-	return {"text": _label.get_parsed_text(), "markup": _label.text, "pending": _waiting.size(),
+		return tokens
+	tokens.merge({"text": _label.get_parsed_text(), "markup": _label.text, "pending": _waiting.size(),
 		"scene_input": _scene_layout, "scene_text": _scene_reply.get_parsed_text() if is_instance_valid(_scene_reply) and _scene_reply.is_visible_in_tree() else "",
 		"reply_error": _reply_error.text if _reply_error.is_visible_in_tree() else "",
 		"input_visible": entry.is_visible_in_tree(), "input_path": str(entry.get_path()),
 		"index_below_commands": input_row.get_index() == _command_bar.get_index() + 1,
 		"input_height": entry.size.y, "input_armed": entry.editable, "exe_on_right": send_button.get_index() > entry.get_index(),
 		"regenerate_available": not regenerate_button.disabled,
-		"regenerate_below_log": regenerate_button.get_index() == _label.get_index() + 1}
+		"regenerate_below_log": regenerate_button.get_index() == _label.get_index() + 1})
+	return tokens

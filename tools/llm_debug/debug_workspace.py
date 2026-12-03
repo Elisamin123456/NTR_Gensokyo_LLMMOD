@@ -387,7 +387,7 @@ class DebugWorkspace(ttk.Frame):
         if not context:
             context = {"性格": self.rival_preset_key.get(), "强度": "强", "真命": "未定", "目标": "未定"}
         try:
-            self._gen_future = api_bridge.generate_rival(context)
+            self._gen_future = api_bridge.generate_rival(context, on_usage=self._get_scheduler().record_usage)
         except (OSError, ValueError) as exc:
             self.status_var.set(str(exc))
             return

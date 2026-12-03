@@ -43,16 +43,32 @@ class APISettings:
     model: str = ""
     call_api: bool = False
     models: tuple[str, ...] = ()
+    secondary_address: str = ""
+    secondary_api_key: str = ""
+    secondary_model: str = ""
+    secondary_models: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path=API_PATH):
         if not path.is_file():
             return cls()
         data = json.loads(path.read_text(encoding="utf-8"))
-        return cls(data["address"], data["api_key"], data["model"], data["call_api"], tuple(data["models"]))
+        return cls(data["address"], data["api_key"], data["model"], data["call_api"], tuple(data["models"]),
+                   data.get("secondary_address", ""), data.get("secondary_api_key", ""),
+                   data.get("secondary_model", ""), tuple(data.get("secondary_models", ())))
 
     def save(self, path=API_PATH):
         write_json(path, asdict(self))
+
+    def for_secondary(self) -> "APISettings":
+        address = self.secondary_address.strip()
+        model = self.secondary_model.strip()
+        if address:
+            if not model and self.model.strip() in self.secondary_models:
+                model = self.model.strip()
+            return replace(self, address=address, api_key=self.secondary_api_key,
+                           model=model, models=self.secondary_models)
+        return replace(self, model=model or self.model, models=self.secondary_models or self.models)
 
     def url(self, resource):
         address = urlsplit(self.address.strip())
@@ -78,8 +94,14 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 class APIClient:
-    def __init__(self, settings):
+    def __init__(self, settings, *, role="primary", on_usage=None):
         self.settings = settings
+        self.role = role
+        self.on_usage = on_usage
+        self.last_usage = None
+
+    def secondary_client(self) -> "APIClient":
+        return APIClient(self.settings.for_secondary(), role="secondary", on_usage=self.on_usage)
 
     def _request(self, resource, data=None):
         headers = {"Accept": "application/json"}
@@ -104,6 +126,8 @@ class APIClient:
 
     def connect(self):
         data = self._request("models")
+        if not isinstance(data, dict):
+            raise APIError("接口未返回可用模型")
         models = tuple(sorted({item["id"] for item in data.get("data", ())
                                if isinstance(item, dict) and isinstance(item.get("id"), str)}))
         if not models:
@@ -111,13 +135,28 @@ class APIClient:
         return replace(self.settings, models=models,
                        model=self.settings.model if self.settings.model in models else models[0])
 
-    def chat(self, messages, response_format=None):
+    def _validate_chat_settings(self):
+        if self.role == "secondary" and self.settings.secondary_address.strip() and not self.settings.model.strip():
+            raise APIError("请在 LLM API 设置中为次要接口选择模型")
         if not self.settings.address.strip() or not self.settings.model.strip():
             raise APIError("请在「LLM API」设置中连接并选择模型")
+
+    def chat(self, messages, response_format=None):
+        self.last_usage = None
+        self._validate_chat_settings()
         body = {"model": self.settings.model, "messages": messages}
         if response_format:
             body["response_format"] = response_format
         reply = self._request("chat/completions", body)
+        usage = reply.get("usage") if isinstance(reply, dict) else None
+        if isinstance(usage, dict):
+            counts = {key: usage[key] if type(usage.get(key)) is int else None
+                      for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+            if counts["total_tokens"] is None and None not in (counts["prompt_tokens"], counts["completion_tokens"]):
+                counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+            self.last_usage = {"role": self.role, "model": self.settings.model, **counts}
+            if self.on_usage is not None:
+                self.on_usage(self.last_usage)
         try:
             content = reply["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
