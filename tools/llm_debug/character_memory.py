@@ -233,7 +233,38 @@ def remove_reply(journals, event_id, names):
             yield actor
 
 
-def stage(event, player_input="", response=None):
+def _present_actors(event, state):
+    if not isinstance(state, dict):
+        return ()
+    if event.event.get("kind") == "scene_act":
+        scene = state.get("scene")
+        if not isinstance(scene, dict):
+            return ()
+        present = []
+        for candidate in (scene.get("id"), *(scene.get("others") or ()), *(scene.get("participants") or ())):
+            if candidate in HERO_NAMES or candidate == "rival":
+                present.append(candidate)
+        return tuple(dict.fromkeys(present))
+    pc_room = state.get("pc", {}).get("room")
+    if not pc_room:
+        return ()
+    present = []
+    for actor, row in (state.get("heroines") or {}).items():
+        if actor not in HERO_NAMES or not isinstance(row, dict):
+            continue
+        if row.get("room") != pc_room:
+            continue
+        self_state = row.get("self") or {}
+        if self_state.get("asleep") or self_state.get("day_sleep"):
+            continue
+        present.append(actor)
+    rival = state.get("rival")
+    if isinstance(rival, dict) and rival.get("room") == pc_room:
+        present.append("rival")
+    return tuple(present)
+
+
+def stage(event, player_input="", response=None, state=None):
     user, _, action, day, time, place = describe_event(event, event.event, event.state)
     if day is None:
         return {}
@@ -262,6 +293,58 @@ def stage(event, player_input="", response=None):
         if response:
             entry["generated_event_id"] = event.event["event_id"]
         entry["replies"].append({"source": source, "action": movement, "dialogue": dialogue})
+
+    # Faithful room POV: awake characters in the same room witness the conversation/group event.
+    present = _present_actors(event, state)
+    if present and (rows or player_input or (event.event["kind"] == "command" and action)):
+        target_id = event.event.get("target") or ""
+        target_name = event.names.get(target_id) or HERO_NAMES.get(target_id, "")
+        if target_id == "rival" and not target_name:
+            target_name = event.names.get("rival") or "对手"
+        observed_replies = [
+            {
+                "source": source,
+                "speaker": event.names.get(actor) or HERO_NAMES.get(actor, "对手" if actor == "rival" else actor),
+                "action": movement,
+                "dialogue": dialogue,
+            }
+            for actor, source, movement, dialogue in rows
+            if actor in HERO_NAMES or actor == "rival"
+        ]
+        user_label = "玩家" if user == "玩家" else f"玩家{user}"
+        for witness in present:
+            if witness in by_actor:
+                # For multi-speaker room conversations, also let participants hear what others in the room said.
+                other_lines = [
+                    {
+                        "source": source,
+                        "speaker": event.names.get(actor) or HERO_NAMES.get(actor, "对手" if actor == "rival" else actor),
+                        "action": movement,
+                        "dialogue": dialogue,
+                    }
+                    for actor, source, movement, dialogue in rows
+                    if actor != witness and (actor in HERO_NAMES or actor == "rival")
+                ]
+                if other_lines:
+                    by_actor[witness]["replies"].extend(other_lines)
+                continue
+            if not target_id or target_id == witness:
+                witness_event = f"与{user_label}及在场众人一起进行了{action}" if action else f"与{user_label}在场共处"
+            else:
+                witness_event = f"在场目睹{user_label}对{target_name}进行了{action}" if action else f"在场目睹{user_label}与{target_name}的互动"
+            replies = list(observed_replies)
+            if not replies:
+                fallback_src = f'{event.event["event_id"]}:witness:{witness}'
+                replies = [{"source": fallback_src, "speaker": "", "action": witness_event, "dialogue": ""}]
+            entry = {
+                "day": int(day), "time": time or "", "place": place or "",
+                "user": user, "event": "", "input": player_input,
+                "witness": True, "witness_event": witness_event,
+                "replies": replies,
+            }
+            if response:
+                entry["generated_event_id"] = event.event["event_id"]
+            by_actor[witness] = entry
     return by_actor
 
 
@@ -291,16 +374,19 @@ def _event_line(entry, name):
         return f"{prefix}{name}的幕后记忆：{_background_note(entry)}"
     user = "玩家" if entry["user"] == "玩家" else f'玩家{entry["user"]}'
     lines = []
-    if entry["event"]:
+    if entry.get("witness") and entry.get("witness_event"):
+        lines.append(f'你{entry["witness_event"]}')
+    elif entry["event"]:
         lines.append(f'{user}对{name}进行了{entry["event"]}')
     if entry["input"]:
         lines.append(f'{user}输入：{entry["input"]}')
     for reply in entry["replies"]:
-        if reply["action"]:
+        speaker = reply.get("speaker") or name
+        if reply["action"] and reply["action"] != entry.get("witness_event"):
             viewpoint = "（原作叙述中的“你”指玩家）" if not entry.get("generated_event_id") and "你" in reply["action"] else ""
-            lines.append(f'{name}的动作{viewpoint}：{reply["action"]}')
+            lines.append(f'{speaker}的动作{viewpoint}：{reply["action"]}')
         if reply["dialogue"]:
-            lines.append(f'{name}说：{reply["dialogue"]}')
+            lines.append(f'{speaker}说：{reply["dialogue"]}')
     return prefix + "\n".join(lines)
 
 

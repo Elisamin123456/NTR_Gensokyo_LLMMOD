@@ -21,6 +21,8 @@ def profile_for(data_dir, mode):
         Path(folder).mkdir(parents=True, exist_ok=True)
     if embedded:
         env["LLM_MOD_SAVE_MODE"] = mode
+    if mode == "debug":
+        env["LLM_MOD_DEBUG_HYPNO"] = "1"
     shared_save = data_dir.parent.parent / "save"
     if shared_save.is_dir():
         env["LLM_MOD_SAVE_DIR"] = str(shared_save)

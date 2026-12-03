@@ -223,7 +223,7 @@ class SavePromptScheduler:
                 generated = hook_blocks(event, record.get("player_input", ""))
                 blocks.update({name: {**generated[name], "event_id": record["event_id"]} for name in HOOK_BLOCKS})
                 if not record.get("replace_requested"):
-                    original = stage(event)
+                    original = stage(event, state=record.get("state_after"))
                     list(accept(blocks["character_memory"], original, _native_sources(original)))
         _seal_checkpoint(self._checkpoint_path(key), {"version": 1, "save_key": key, "blocks": blocks})
         return blocks
@@ -483,12 +483,13 @@ class SavePromptScheduler:
             segments = result["log_output"]["segments"] if response and api_client is not None else []
         else:
             segments = []
-        native = stage(event, text)
+        native = stage(event, text, state=record.get("state_after"))
         if record.get("replace_requested") or segments or (active and api_client is not None and "error" in result):
             for entry in native.values():
                 entry["fallback_event_id"] = event_id
             self.pending[event_id] = {"玩家说": text, "day": int(record["state_after"].get("day", self.day)),
-                                     "attempt": attempt, "角色记忆": stage(event, text, response) if segments else {},
+                                     "attempt": attempt,
+                                     "角色记忆": stage(event, text, response, state=record.get("state_after")) if segments else {},
                                      "原作角色记忆": native,
                                      "角色回复": [{"角色": row["speaker_id"], "正文": row["text"],
                                                  "source": row["source_log_id"].split("#", 1)[0]}

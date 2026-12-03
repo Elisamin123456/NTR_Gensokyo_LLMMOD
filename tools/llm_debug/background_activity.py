@@ -106,6 +106,34 @@ def _friend_chats(before, after, rooms_after, names):
             yield room_label(room), {actor: f"与{_name(names, peer)}交谈。", peer: f"与{_name(names, actor)}交谈。"}
 
 
+def _knowledge_updates(before, after, names):
+    previous, current = before.get("heroines", {}), after.get("heroines", {})
+    for actor, row in current.items():
+        if actor not in HERO_NAMES or not isinstance(row, dict):
+            continue
+        old_items = previous.get(actor, {}).get("knowledge", []) if isinstance(previous.get(actor), dict) else []
+        new_items = row.get("knowledge", [])
+        if not isinstance(new_items, list) or len(new_items) <= len(old_items):
+            continue
+        for item in new_items[len(old_items):]:
+            if not isinstance(item, dict):
+                continue
+            about = _name(names, item.get("about", "")) if item.get("about") else ""
+            who = names.get("pc", "玩家") if item.get("actor") == "pc" else _name(names, item.get("actor", "")) if item.get("actor") else ""
+            place = room_label(item.get("place", "")) or room_label(item.get("room", ""))
+            source = "亲眼看到" if item.get("source") == "seen" else "听说"
+            kind = str(item.get("kind", ""))
+            if kind == "entered" and who and about:
+                text = f"{source}{who}与{about}一起进入了{place or '房间'}。"
+            elif who and about:
+                text = f"{source}关于{who}与{about}的异常动向（{kind}）。"
+            elif about:
+                text = f"{source}关于{about}的动向（{kind}）。"
+            else:
+                continue
+            yield room_label(item.get("room", "")) or place, {actor: text}
+
+
 def _event(kind, important, day, time, place, per_actor, names):
     return {"kind": kind, "important": important, "actors": tuple(per_actor), "day": int(day), "time": time,
             "place": place, "summary": "".join(_name(names, actor) + action for actor, action in per_actor.items()),
@@ -127,6 +155,8 @@ def background_events(record, names, catalog):
                   for (important, _, place), per_actor in presence.items())
     events.extend(_event("friend_chat", True, day, time, place, per_actor, names)
                   for place, per_actor in _friend_chats(before, after, rooms_after, names))
+    events.extend(_event("knowledge", True, day, time, place, per_actor, names)
+                  for place, per_actor in _knowledge_updates(before, after, names))
     return events
 
 

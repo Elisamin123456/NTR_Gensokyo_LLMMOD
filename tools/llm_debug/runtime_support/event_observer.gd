@@ -27,6 +27,7 @@ var _pending_scene: Dictionary = {}
 var _scene_action: Dictionary = {}
 var _submitted_input := ""
 var _executing := false
+var _debug_hypno := false
 
 func _ready() -> void:
 	print("LLM_EVENT_OBSERVER_READY")
@@ -53,6 +54,8 @@ func _ready() -> void:
 	DirAccess.make_dir_recursive_absolute(_directory)
 	_session_id = "%d-%d" % [Time.get_unix_time_from_system(), OS.get_process_id()]
 	_gs = get_node("/root/GameState")
+	_debug_hypno = OS.get_environment("LLM_MOD_DEBUG_HYPNO") == "1"
+	_apply_debug_hypno()
 	_view = LogViewHook.new(_gs, _directory)
 	_saves = SaveHook.new(_gs, _hint_loaded_slot, _capture_native_save)
 	_api_settings = APISettingsHook.new(_directory)
@@ -266,6 +269,8 @@ func _on_state_changed() -> void:
 	var current: Object = _gs.get("state")
 	if current != _state_object:
 		_state_object = current
+		_apply_debug_hypno()
+		after = _snapshot()
 		_previous = after
 		_messages = []
 		_pending_command.clear()
@@ -367,10 +372,17 @@ func _describe_characters() -> Dictionary:
 	var result := {}
 	for id in state.call("heroine_ids"):
 		var definition: Dictionary = state.call("def", id)
+		var h_data: Dictionary = state.get("heroines").get(id, {}) if state.get("heroines") is Dictionary else {}
+		var h_traits: Dictionary = h_data.get("traits", {}) if h_data is Dictionary else {}
+		var h_self: Dictionary = h_data.get("self", {}) if h_data is Dictionary else {}
 		var row := {"性格类型": definition.get("archetype", "")}
+		var preset_name := _infer_trait_preset(h_traits)
+		if not preset_name.is_empty():
+			row["当前性格预设"] = preset_name
 		for pair in [["社交", "sociability"], ["贞操观念", "chastity"], ["易动心程度", "fickleness"],
-				["嫉妒心", "jealousy"], ["积极性", "initiative"], ["怕寂寞", "loneliness"],
-				["情绪起伏", "mood_swing"], ["修罗场反应", "drama"]]:
+				["嫉妒心", "jealousy"], ["积极性", "initiative"], ["敏感度", "sensitivity"],
+				["情绪起伏", "mood_swing"], ["怕寂寞", "loneliness"], ["性欲强度", "libido"],
+				["修罗场反应", "drama"]]:
 			row[pair[0]] = traits.call("label", state, id, pair[1])
 		row["当前时间"] = time
 		row["当前位置"] = state.call("room_name", state.call("room_of", id))
@@ -379,6 +391,24 @@ func _describe_characters() -> Dictionary:
 			var value: String = status.call("level_text", state, id, pair[1])
 			row[pair[0]] = value.get_slice("（", 1).trim_suffix("）")
 		row["周期"] = status.call("cycle_text", state, id)
+		var live_flags: Array[String] = []
+		if h_self.get("hypno", false):
+			live_flags.append("催眠中（言听计从，无法违抗）")
+		var suggestions = h_self.get("suggestions", [])
+		if suggestions is Array and not suggestions.is_empty():
+			live_flags.append("已植入暗示：" + "、".join(suggestions.map(func(s): return str(s))))
+		if int(h_self.get("drunk", 0)) > 0:
+			live_flags.append("醉酒中（口风变松、容易随波逐流）")
+		var today := int(state.get("day"))
+		if int(h_self.get("pushed_day", 0)) == today or int(h_self.get("shaken_day", 0)) == today:
+			live_flags.append("今日情绪动摇（容易随波逐流）")
+		var clothing := str(h_self.get("clothing", "normal"))
+		if clothing == "underwear":
+			live_flags.append("当前衣着：只穿内衣")
+		elif clothing == "nude":
+			live_flags.append("当前衣着：赤身裸体")
+		if not live_flags.is_empty():
+			row["当前特殊状态"] = "；".join(live_flags)
 		result[id] = row
 	var actor: Dictionary = state.get("rival")
 	var requests: Array[String] = []
@@ -396,6 +426,33 @@ func _describe_characters() -> Dictionary:
 
 func _role_name(state: Object, id: String) -> String:
 	return state.call("name_of", id) if not id.is_empty() else "无"
+
+func _apply_debug_hypno() -> void:
+	if not _debug_hypno or _gs == null:
+		return
+	var state: Object = _gs.get("state")
+	if state == null:
+		return
+	var flags = state.get("flags")
+	if flags is Dictionary and not flags.get("hypno_unlocked", false):
+		flags["hypno_unlocked"] = true
+
+func _infer_trait_preset(h_traits: Dictionary) -> String:
+	if h_traits.is_empty():
+		return ""
+	var chastity := str(h_traits.get("chastity", ""))
+	var fickle := str(h_traits.get("fickleness", ""))
+	var initiative := str(h_traits.get("initiative", ""))
+	var jealousy := str(h_traits.get("jealousy", ""))
+	var libido := str(h_traits.get("libido", ""))
+	var loneliness := str(h_traits.get("loneliness", ""))
+	if chastity in ["any", "loose", "open"] and (initiative in ["carnivore", "aggressive"] or libido in ["insatiable", "high"] or jealousy in ["indifferent", "none"]):
+		return "碧池"
+	if fickle in ["fickle", "flighty"] and loneliness in ["lonely", "needy"] and chastity in ["moody", "any", "loose"]:
+		return "容易随波逐流"
+	if fickle == "devoted" and chastity in ["lover_only", "cautious"] and jealousy in ["jealous", "possessive"]:
+		return "专一"
+	return ""
 
 func _on_cue(kind: String, arg: String, who: String) -> void:
 	if not _records.is_empty():

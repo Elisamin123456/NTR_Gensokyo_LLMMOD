@@ -70,6 +70,7 @@ class Debugger:
         self.call_api = tk.BooleanVar(value=self.api.settings().call_api)
         self._original_save_dir = PROJECT_ROOT.parent / "save"
         self.share_original_save = tk.BooleanVar(value=self._original_save_dir.is_dir())
+        self.debug_hypno = tk.BooleanVar(value=allow_mock)
         self.prompt_title = tk.StringVar(value="Prompt JSON")
         self.status = tk.StringVar(value="启动游戏后，事件会自动出现在左侧。")
         root.title("日志 Mod 调试")
@@ -88,6 +89,8 @@ class Debugger:
                             command=self.toggle_api).pack(side="left", padx=5)
         if self._original_save_dir.is_dir():
             ttk.Checkbutton(toolbar, text="共享原作存档", variable=self.share_original_save).pack(side="left", padx=5)
+        if self.allow_mock:
+            ttk.Checkbutton(toolbar, text="Debug解锁催眠", variable=self.debug_hypno).pack(side="left", padx=5)
         ttk.Button(toolbar, text="API 设置", command=lambda: show_settings(root, self.api)).pack(side="left", padx=5)
         save_entry = ttk.Entry(toolbar, textvariable=self.save_id, width=16)
         save_entry.pack(side="left")
@@ -215,8 +218,12 @@ class Debugger:
             if self.hook:
                 self.scheduler.start_session()
             launch_profile = self.profile
-            if launch_profile is not None and self.share_original_save.get() and self._original_save_dir.is_dir():
-                env = {**launch_profile.environment, "LLM_MOD_SAVE_DIR": str(self._original_save_dir)}
+            if launch_profile is not None:
+                env = dict(launch_profile.environment)
+                if self.share_original_save.get() and self._original_save_dir.is_dir():
+                    env["LLM_MOD_SAVE_DIR"] = str(self._original_save_dir)
+                if self.allow_mock and self.debug_hypno.get():
+                    env["LLM_MOD_DEBUG_HYPNO"] = "1"
                 launch_profile = replace(launch_profile, environment=env)
             self.channel = start_test_game(launch_profile)
         except (OSError, ValueError, RuntimeError) as exc:
