@@ -7,6 +7,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from .api_client import APIClient, API_PATH
 from .api_settings import SettingsBridge, show_settings
+from .debug_workspace import DebugWorkspace
 from .event_hook import numeric_stats, split_event
 from .game_debug import start_test_game
 from .live_prompt import DEFAULT_SAVE_ID, SAVE_ROOT, SavePromptScheduler
@@ -46,6 +47,7 @@ class Debugger:
     allow_mock = True
     _api_turn = None
     _daily_work = None
+    _bg_work = None
     _deferred = ()
     _log_mode = None
 
@@ -112,9 +114,27 @@ class Debugger:
         self.event_box = json_box(event_page)
         self.stats_box = json_box(stats_page)
         self.build_io()
+        self.debug_workspace = DebugWorkspace(
+            self.tabs,
+            get_scheduler=lambda: self.scheduler,
+            get_api_bridge=lambda: self.api,
+            get_latest_rival_context=self._latest_rival_context,
+        )
+        self.tabs.add(self.debug_workspace, text="Debug 空间")
         self.poll()
 
+    def _latest_rival_context(self):
+        for record in reversed(self.records):
+            ctx = record.get("character_context", {}).get("rival")
+            if isinstance(ctx, dict) and ctx:
+                return ctx
+        return {}
+
     def build_io(self):
+        io_bar = ttk.Frame(self.io_page)
+        io_bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(io_bar, text="重新生成选中回复", command=self.regenerate_selected).pack(side="left")
+        ttk.Button(io_bar, text="打开 Debug 空间", command=lambda: self.tabs.select(self.debug_workspace)).pack(side="left", padx=6)
         panes = ttk.Panedwindow(self.io_page, orient="horizontal")
         panes.pack(fill="both", expand=True)
         preview = ttk.Labelframe(panes, padding=6)
@@ -128,6 +148,46 @@ class Debugger:
         decoded.pack(fill="x", pady=(8, 0))
         self.decoded_box = json_box(decoded, height=8)
         self.select_event()
+
+    def regenerate_selected(self):
+        selected = self.history.curselection()
+        if not selected:
+            self.status.set("请先在左侧选择一条已发送对话的记录。")
+            return
+        position = selected[0]
+        original, previous = self.records[position], self.turns[position]
+        if not original.get("player_input", "").strip() or not original.get("replace_requested"):
+            self.status.set("该记录没有可替换的玩家对话，无需重新生成。")
+            return
+        latest_req = max((i for i, rec in enumerate(self.records) if rec.get("replace_requested")), default=None)
+        if position != latest_req or int(original["state_after"].get("day", 0)) <= self.scheduler.closed_through:
+            self.status.set("只能重新生成当天最新一次对话；历史已确认对话不可直接覆盖。")
+            return
+        if self.channel and self.channel.process.poll() is None:
+            self.status.set("游戏运行中请直接点击游戏日志下方的「重新生成」按钮，以保持游戏画面与记忆同步。")
+            return
+        if self._api_turn and not self._api_turn.done():
+            self.status.set("当前已有正在进行的 API 请求，请稍候。")
+            return
+        prev_result = previous if isinstance(previous, dict) else previous.result
+        attempt = int(prev_result.get("attempt", 0)) + 1
+        req = {"record_type": "regenerate", "event_id": original["event_id"],
+               "sequence": original["sequence"], "attempt": attempt}
+        settings = self.api.settings() if self.api else None
+        call_api = self.uses_api(settings)
+        enabled = self.mod_enabled.get()
+        try:
+            if enabled and call_api and self.api:
+                turn = self.scheduler.regenerate(original, previous, req, enabled=True, api_client=APIClient(settings))
+            else:
+                turn = self.scheduler.regenerate(original, previous, req, enabled=enabled)
+        except (OSError, ValueError) as exc:
+            turn = {"error": str(exc), "attempt": attempt}
+        self.turns[position] = turn
+        self.select_event()
+        self.debug_workspace.refresh_memory_tab()
+        err = turn.get("error", "") if isinstance(turn, dict) else turn.result.get("error", "")
+        self.status.set(f"重新生成失败：{err}" if err else f"已离线预览第 {attempt} 次重新生成。")
 
     def toggle_mod(self):
         try:
@@ -169,6 +229,7 @@ class Debugger:
             return
         self.scheduler = scheduler
         self.active_save.set(f"当前配置 {save_id}")
+        self.debug_workspace.refresh_all()
 
     def toggle_game(self):
         if self.channel and self.channel.process.poll() is None:
@@ -213,11 +274,22 @@ class Debugger:
             call_api = self.uses_api(settings)
             self.call_api.set(call_api)
             self.sync_log_mode(call_api)
+        if self._bg_work and self._bg_work.done():
+            try:
+                bg_err = self._bg_work.result()
+                if bg_err:
+                    self.status.set(f"后台记忆 API 提示：{bg_err}")
+                else:
+                    self.debug_workspace.refresh_memory_tab()
+            except Exception as exc:
+                self.status.set(f"后台记忆生成失败：{exc}")
+            self._bg_work = None
         if self._daily_work:
             if not self._daily_work.done():
                 return
             self._daily_work.result()
             self._daily_work = None
+            self.debug_workspace.refresh_memory_tab()
         finished = None
         if self._api_turn:
             future = self._api_turn
@@ -248,7 +320,7 @@ class Debugger:
                         valid = (original.get("replace_requested") and original.get("player_input", "").strip()
                                  and original["sequence"] == record["sequence"]
                                  and int(original["state_after"].get("day", 0)) > self.scheduler.closed_through
-                                 and record["attempt"] == previous_result.get("attempt", 0) + 1)
+                                 and record["attempt"] > previous_result.get("attempt", 0))
                         if valid:
                             enabled = self.mod_enabled.get() and self.channel.process.poll() is None
                             try:
@@ -280,6 +352,7 @@ class Debugger:
                         self.history.delete(0, "end")
                         self.select_event()
                         show_json(self.stats_box, {"current": numeric_stats(record["state"]) or {}})
+                        self.debug_workspace.refresh_all()
                         follow = True
                     continue
                 requested = record.get("replace_requested", False)
@@ -321,6 +394,13 @@ class Debugger:
         code = self.channel.process.poll()
         if code is None and call_api and self._api_turn is None and self.scheduler.summary_due():
             self._daily_work = self.api.pool.submit(self.scheduler.summarize_days, APIClient(settings))
+        if (code is None and call_api and self._api_turn is None and self._bg_work is None
+                and hasattr(self.scheduler, "drain_background_queue")):
+            batch = self.scheduler.drain_background_queue()
+            if batch:
+                self._bg_work = self.api.pool.submit(
+                    self.scheduler.enrich_background_batch, batch, APIClient(settings)
+                )
         if code is not None:
             self.launch_button.configure(text="启动测试游戏")
             self.status.set(f"游戏已停止（{code}） · {len(self.records)} 条记录" if self.ready else

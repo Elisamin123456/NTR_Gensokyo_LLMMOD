@@ -1,8 +1,8 @@
 extends RefCounted
 ## Extend the original options tabs with API and custom prompt pages.
 
-const CUSTOM_ACTORS := ["global", "marisa", "sanae", "reimu", "sakuya"]
-const CUSTOM_NAMES := ["全局", "魔理沙", "早苗", "灵梦", "咲夜"]
+const CUSTOM_ACTORS := ["global", "marisa", "sanae", "reimu", "sakuya", "rival"]
+const CUSTOM_NAMES := ["全局", "魔理沙", "早苗", "灵梦", "咲夜", "对手"]
 
 var _directory: String
 var _api_page: VBoxContainer
@@ -87,6 +87,7 @@ func _build_custom(content: VBoxContainer) -> void:
 		_custom_tabs.set_tab_title(index, CUSTOM_NAMES[index])
 		var form := {"prefix": _text_box(page, "前置词", 66), "suffix": _text_box(page, "后置词", 66)}
 		if actor != "global":
+			form["long_term"] = _text_box(page, "长期记忆", 85)
 			form["memory"] = _text_box(page, "当前记忆", 185)
 		form["revision"] = ""
 		_forms[actor] = form
@@ -142,6 +143,8 @@ func _custom_request(operation: String) -> void:
 	if operation == "custom_save":
 		request.merge({"prefix": form.prefix.text, "suffix": form.suffix.text, "revision": form.revision,
 			"memory": form.memory.text if form.has("memory") else ""})
+		if form.has("long_term"):
+			request["long_term"] = form.long_term.text
 	_send(request)
 
 func _send(request: Dictionary) -> void:
@@ -180,6 +183,7 @@ func poll() -> void:
 			form.suffix.text = custom.suffix
 			if form.has("memory"):
 				form.memory.text = custom.memory
+				form.long_term.text = custom.get("long_term", "")
 				form.revision = custom.revision
 		if CUSTOM_ACTORS[_custom_tabs.current_tab] != _pending_actor:
 			_custom_request("custom_status")

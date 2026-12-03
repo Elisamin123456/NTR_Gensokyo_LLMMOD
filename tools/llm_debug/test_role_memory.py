@@ -6,9 +6,12 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
 
+from .api_client import APIError, write_json
+from .background_activity import background_activity, background_events
 from .character_memory import CharacterMemory, stage
 from .event_hook import EventHookReader, split_event
 from .live_prompt import SavePromptScheduler
+from .persona_store import DEFAULT_CONFIG
 from .prompt_interpreter import interpret_hook, sample_response
 from .prompt_scheduler import compact_json
 from .role_context import role_blocks
@@ -137,16 +140,186 @@ class RoleMemoryTests(unittest.TestCase):
                 record, event = observed(actor, "测试角色")
                 record["character_context"] = {actor: {"好感度": "不太在意", "修罗场反应": "发怒"}}
                 blocks = role_blocks(event, record)
-                self.assertIn("请你扮演测试角色进行对话。", blocks["system"])
-                self.assertIn("你无法使用灵力和魔法", blocks["system"])
+                self.assertEqual(blocks["system"], DEFAULT_CONFIG["system_prompts"]["heroine"].replace("{char}", "测试角色"))
                 self.assertTrue(blocks["character"].startswith("请你扮演以下角色：测试角色\n"))
+                for key in ("archetype", "bio", "speech_style", "relationship_guide"):
+                    self.assertIn(DEFAULT_CONFIG["characters"][actor][key], blocks["character"])
                 self.assertIn("好感度：不太在意\n修罗场反应：发怒", blocks["character"])
         record, event = observed("rival", "对手姓名")
-        record["character_context"] = {"rival": {"目标": "博丽灵梦", "所托之事": "无"}}
+        native = {"真命": "雾雨魔理沙", "目标": "博丽灵梦", "所托之事": "无",
+                  "性欲": 3, "强度": "普通", "性格": "温柔"}
+        record["character_context"] = {"rival": native}
         blocks = role_blocks(event, record)
-        self.assertIn("请你扮演对手姓名进行对话。", blocks["system"])
-        self.assertIn("四位幻想乡的女人和一位陌生男人", blocks["system"])
-        self.assertEqual(blocks["character"], "目标：博丽灵梦\n所托之事：无")
+        self.assertEqual(blocks["system"], DEFAULT_CONFIG["system_prompts"]["rival"].replace("{char}", "对手姓名"))
+        rival = DEFAULT_CONFIG["characters"]["rival"]
+        for field in ("bio", "speech_style", "relationship_guide"):
+            self.assertIn(rival[field], blocks["character"])
+        self.assertIn(rival["personality_presets"]["温柔"], blocks["character"])
+        self.assertNotIn(rival["personality_presets"]["强势"], blocks["character"])
+        for label, value in native.items():
+            self.assertIn(f"{label}：{value}", blocks["character"])
+
+    def test_role_config_hot_reloads_between_captures_and_on_regenerate(self):
+        record, _ = observed("rival", "诚")
+        record.update(character_context={"rival": {"性格": "旁观"}}, player_input="早上好", replace_requested=True)
+        catalog = {"rival": {"aliases": ["诚"], "profile": {"name": "诚"}}}
+        with tempfile.TemporaryDirectory() as root:
+            scheduler = SavePromptScheduler(root, "game", catalog=catalog, allow_mock=True)
+            first = scheduler.capture(record, enabled=True, raw_input=record["player_input"])
+            self.assertIn(DEFAULT_CONFIG["characters"]["rival"]["bio"], json.loads(first.payload)["character"])
+            write_json(scheduler.persona_store.path, {
+                "system_prompts": {"rival": "新的系统提示：{char}"},
+                "characters": {"rival": {"bio": "负责值班", "capabilities": "善于记账",
+                                         "personality_presets": {"旁观": "先听再回答"}}},
+            })
+            retry = scheduler.regenerate(record, first, {"event_id": "run:1", "attempt": 1})
+            later = scheduler.capture(record)
+            for turn in (retry, later):
+                blocks = json.loads(turn.payload)
+                self.assertEqual(blocks["system"], "新的系统提示：诚")
+                for text in ("负责值班", "善于记账", "先听再回答", "性格：旁观", "原作对白"):
+                    self.assertIn(text, blocks["character"] + blocks["event"])
+
+    def test_old_journal_and_independent_tier_edits_round_trip(self):
+        with tempfile.TemporaryDirectory() as root:
+            journal = CharacterMemory(Path(root) / "memory")
+            _, event = observed("sakuya", "咲夜", day=3)
+            legacy = {"entries": [stage(event)["sakuya"]], "summaries": [], "edits": {}}
+            write_json(journal.directory / "sakuya.json", legacy)
+            self.assertEqual(journal.get_long_term("sakuya"), "")
+            journal.set_long_term("sakuya", "答应帮玩家整理书籍。")
+            journal.save_tiers("sakuya", "咲夜", 3, journal.get_long_term("sakuya"),
+                               "第1天：\n我收拾了厨房。\n\n第2天：\n我去过庭院。", "我在桌边等候。")
+            tiers = journal.get_tiers("sakuya", "咲夜", 3)
+            self.assertEqual(tiers["today"], "我在桌边等候。")
+            self.assertEqual(tiers["long_term"], "答应帮玩家整理书籍。")
+            self.assertIn("第2天：\n我去过庭院。", tiers["summaries"])
+            self.assertEqual(journal.get("sakuya")["entries"], legacy["entries"])
+            prompt = journal.prompt(event)
+            self.assertLess(prompt.index("【长期记忆】"), prompt.index("第1天"))
+            self.assertLess(prompt.index("第2天"), prompt.index("第3天"))
+            archive = (journal.directory / "sakuya.md").read_text(encoding="utf-8")
+            for text in ("【长期记忆】", "【往日摘要】", "## 原始记录", "原作对白"):
+                self.assertIn(text, archive)
+            journal.save_tiers("rival", "诚", 1, "先确认约定。", "手动录入的摘要。", "今天搬了书。")
+            self.assertEqual(journal.get_tiers("rival", "诚", 1),
+                             {"long_term": "先确认约定。", "summaries": "手动录入的摘要。", "today": "今天搬了书。"})
+
+    def test_daily_summary_merges_long_term_and_keeps_old_text_on_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            journal = CharacterMemory(Path(root) / "memory")
+            _, event = observed("sakuya", "咲夜", day=1)
+            journal.append(stage(event), ("run:1:0",))
+            journal.set_long_term("sakuya", "一项旧约定")
+            names = {"sakuya": "咲夜"}
+            summarize = Mock(return_value={"sakuya": "我守过约。"})
+
+            def merge(actor, name, day, existing, summary, instruction):
+                self.assertEqual(journal.get(actor)["summaries"][-1]["text"], summary)
+                self.assertEqual((actor, name, day, existing, summary, instruction),
+                                 ("sakuya", "咲夜", 1, "一项旧约定", "我守过约。", "合并"))
+                return "一项旧约定；已履行。"
+
+            journal.summarize_day(1, names, names, summarize, "摘要", merge, "合并")
+            summarize.assert_called_once()
+            self.assertEqual(summarize.call_args.args[2], "摘要")
+            self.assertEqual(journal.get_long_term("sakuya"), "一项旧约定；已履行。")
+            for day, response in ((2, Mock(side_effect=RuntimeError("请求中断"))), (3, Mock(return_value=" "))):
+                _, event = observed("sakuya", "咲夜", day=day)
+                journal.append(stage(event), ("run:1:0",))
+                journal.summarize_day(day, names, names, summarize, merge_long_term=response)
+                response.assert_called_once()
+                self.assertEqual(journal.get_long_term("sakuya"), "一项旧约定；已履行。")
+                self.assertEqual(journal.get("sakuya")["summaries"][-1]["start"], day)
+
+    def test_background_queue_policy_template_first_and_enrichment_idempotency(self):
+        record = recorded_event("next")
+        names = {"pc": "玩家", "rival": "诚", "reimu": "灵梦", "marisa": "魔理沙", "sakuya": "咲夜"}
+        catalog = {actor: {"aliases": [name], "profile": {"name": name}} for actor, name in names.items()}
+        before = {"day": 3, "slot": "early", "pc": {"room": "room_pc"}, "rival": {"room": "kitchen", "name": "诚"},
+                  "heroines": {"sakuya": {"room": "hall"}, "reimu": {"room": "engawa"}, "marisa": {"room": "garden"}}}
+        after = deepcopy(before)
+        after["heroines"]["sakuya"]["room"] = "kitchen"
+        after["heroines"]["reimu"].update(room="garden", chat_with_slot=["marisa"])
+        after["heroines"]["marisa"]["chat_with_slot"] = ["reimu"]
+        after["rival_log"] = ["3日目早朝：咲夜に褒める"]
+        record.update(state_before=before, state_after=after, action_parameters={}, log_segments=[],
+                      event={"kind": "next", "id": "early", "entity_id": ""},
+                      character_context={"rival": {"性格": "病弱"}})
+        events = background_events(record, names, catalog)
+        self.assertEqual([(event["kind"], event["important"]) for event in events],
+                         [("rival_action", True), ("presence", True), ("presence", False),
+                          ("presence", False), ("friend_chat", True)])
+        self.assertEqual(set(events[1]["actors"]), {"sakuya", "rival"})
+        self.assertEqual(list(background_activity(record, names, catalog)), [
+            (actor, event["day"], event["time"], event["place"], action)
+            for event in events for actor, action in event["per_actor"].items()
+        ])
+        with tempfile.TemporaryDirectory() as root:
+            scheduler = SavePromptScheduler(root, "game", catalog=catalog)
+            scheduler.character_memory.set_long_term("rival", "先听其他人的意见。")
+            for index, (mode, count) in enumerate((("template_only", 0), ("important_only", 3), ("all", 5)), 1):
+                write_json(scheduler.persona_store.path, {"background_api_mode": mode, "system_prompts": {"background": "幕后"}})
+                turn = scheduler.capture({**record, "event_id": f"run:{index}"})
+                self.assertIsNone(turn.response)
+                batch = scheduler.drain_background_queue()
+                self.assertEqual(len(batch), count)
+                self.assertEqual(scheduler.drain_background_queue(), [])
+                self.assertIn("得到了诚的称赞", scheduler.memory_tiers("sakuya")["today"])
+
+            def generate(_description, actors_context, instruction):
+                self.assertEqual(instruction, "幕后")
+                rival = actors_context.get("rival")
+                if rival:
+                    self.assertEqual(rival["long_term"], "先听其他人的意见。")
+                    self.assertEqual(rival["persona"]["personality_guide"],
+                                     DEFAULT_CONFIG["characters"]["rival"]["personality_presets"]["病弱"])
+                return {actor: f"我记得发生了这件事（{actor}）。" for actor in actors_context}
+
+            api = Mock(enrich_background=Mock(side_effect=generate))
+            self.assertEqual(scheduler.enrich_background_batch(batch, api), "")
+            self.assertEqual(api.enrich_background.call_count, 5)
+            self.assertIn("我记得发生了这件事（rival）", scheduler.memory_tiers("rival")["today"])
+            self.assertNotIn("（rival）", scheduler.memory_tiers("reimu")["today"])
+            journals = scheduler.character_memory.snapshot()
+            scheduler.enrich_background_batch(batch, api)
+            self.assertEqual(scheduler.character_memory.snapshot(), journals)
+            api.enrich_background.side_effect = APIError("后台请求中断")
+            self.assertIn("后台请求中断", scheduler.enrich_background_batch(batch[:1], api))
+            self.assertEqual(scheduler.character_memory.snapshot(), journals)
+
+            def restore_during_request(_description, actors_context, _instruction):
+                scheduler.restore("", {"day": 3})
+                return {actor: "旧存档的回答" for actor in actors_context}
+
+            api.enrich_background.side_effect = restore_during_request
+            self.assertEqual(scheduler.enrich_background_batch(batch, api), "")
+            self.assertEqual(scheduler.character_memory.snapshot(), {})
+
+    def test_enrichment_added_during_or_after_summary_stays_visible_on_the_next_day(self):
+        with tempfile.TemporaryDirectory() as root:
+            journal = CharacterMemory(Path(root) / "memory")
+            _, event = observed("rival", "诚")
+            native = stage(event)
+            journal.append(native, ("run:1:0",))
+
+            def append_note(source, text):
+                entry = {**native["rival"], "background_enrichment_id": source,
+                         "replies": [{"source": source, "action": text, "dialogue": ""}]}
+                journal.append({"rival": entry}, (source,))
+
+            def summarize(_day, notes, _instruction):
+                self.assertIn("原作对白", notes["rival"])
+                append_note("a", "我帮忙搬了书。")
+                return {"rival": "我与玩家交谈。"}
+
+            journal.summarize_day(1, ["rival"], {"rival": "诚"}, summarize)
+            append_note("b", "我随后收好了钥匙。")
+            append_note("b", "我随后收好了钥匙。")
+            tomorrow = journal.current("rival", "诚", 2)
+            self.assertIn("第1天：\n我与玩家交谈。", tomorrow)
+            self.assertEqual(tomorrow.count("我帮忙搬了书。"), 1)
+            self.assertEqual(tomorrow.count("我随后收好了钥匙。"), 1)
 
     def test_prompt_uses_that_day_and_summaries_while_archive_keeps_originals(self):
         with tempfile.TemporaryDirectory() as root:
@@ -201,16 +374,21 @@ class RoleMemoryTests(unittest.TestCase):
             next_day["log_segments"] = []
             api = Mock()
             api.summarize_day.return_value = {"sakuya": "我放好了杯子。"}
+            api.merge_long_term.return_value = "我负责收拾茶具。"
+            write_json(scheduler.persona_store.path, {"system_prompts": {"daily_summary": "自定摘要", "long_term_merge": "自定合并"}})
             self.assertTrue(scheduler.summary_due(next_day))
             self.assertIsNone(scheduler.capture(next_day, api_client=api).response)
             api.summarize_day.assert_called_once()
             self.assertIn("手动备注", api.summarize_day.call_args.args[1]["sakuya"])
+            self.assertEqual(api.summarize_day.call_args.args[2], "自定摘要")
+            api.merge_long_term.assert_called_once_with("咲夜", 1, "", "我放好了杯子。", "自定合并")
             api.reply.assert_not_called()
             scheduler.capture(next_day, api_client=api)
             api.summarize_day.assert_called_once()
             talk, _ = observed("sakuya", "咲夜", day=2)
             prompt = json.loads(scheduler.capture(talk, enabled=True, raw_input="今天好").payload)
             self.assertIn("我放好了杯子", prompt["memory"])
+            self.assertIn("【长期记忆】\n我负责收拾茶具。", prompt["memory"])
             self.assertNotIn("原作对白", prompt["memory"])
             self.assertEqual(prompt["pre_input"], "全局前\n\n角色前")
             self.assertEqual(prompt["post_input"], "角色后\n\n全局后")

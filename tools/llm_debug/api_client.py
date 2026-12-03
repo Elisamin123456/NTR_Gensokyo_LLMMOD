@@ -1,18 +1,24 @@
 """Shared local settings and an OpenAI-compatible HTTP client."""
 from dataclasses import asdict, dataclass, replace
+from http.client import HTTPException
 import json
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .prompt_interpreter import log_slots
+from .prompt_interpreter import ACTION_START, FORMAT_TAG, log_slots
 from .prompt_scheduler import compact_json
 
 
 API_PATH = Path(__file__).resolve().parent / ".local" / "api_settings.json"
+THINK = re.compile(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", re.I | re.S)
+FENCE = re.compile(r"```(?:(?:json|text|plaintext|markdown)(?=[\s\[{]))?", re.I)
+QUOTE = re.compile(r'「([^」]*)」|“([^”]*)”|"([^"]*)"|『([^』]*)』')
+LIST_MARK = re.compile(r"^(?:[-*+]\s+|\d+[.)、]\s*)")
+ACTION_LINE = re.compile(r"^(?:动作\s*[：:]\s*(.+)|[（(](.+)[）)]|\*(.+)\*)$")
 
 
 def write_json(path, data):
@@ -91,9 +97,9 @@ class APIClient:
                 return json.load(response)
         except HTTPError as exc:
             raise APIError(f"接口返回 HTTP {exc.code}", exc.code) from None
-        except (OSError, URLError) as exc:
+        except (OSError, HTTPException) as exc:
             raise APIError("无法连接 API 或等待回复超时") from exc
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             raise APIError("API 返回的内容不是有效 JSON") from exc
 
     def connect(self):
@@ -116,6 +122,9 @@ class APIClient:
             content = reply["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
             raise APIError("API 未返回对话正文") from None
+        if isinstance(content, list):
+            content = "\n".join(part["text"] for part in content
+                                if isinstance(part, dict) and isinstance(part.get("text"), str))
         if not isinstance(content, str) or not content.strip():
             raise APIError("API 返回了空回复")
         return content.strip()
@@ -129,52 +138,240 @@ class APIClient:
                       "additionalProperties": False}
         schema = {"type": "object", "properties": {"log_output": {"type": "array", "items": row_schema}},
                   "required": ["log_output"], "additionalProperties": False}
-        response_format = {"type": "json_schema", "json_schema": {"name": "roleplay_log", "strict": True,
-                                                                "schema": schema}}
-        try:
-            content = self.chat(messages, response_format)
-        except APIError as exc:
-            if exc.status not in (400, 422):
-                raise
-            content = self.chat(messages)
-        try:
-            rows = json.loads(content)["log_output"]
-        except (ValueError, TypeError, KeyError):
-            rows = _plain_rows(content, slots)
-        if not isinstance(rows, list) or len(rows) != len(slots) or any(not isinstance(row, dict) for row in rows):
-            raise APIError("API 回复的行数与当前日志不符")
-        rows = [{key: row.get(key) for key in ("dialogue", "action")} for row in rows]
+        content = self._structured_chat(messages, "roleplay_log", schema)
+        rows = _reply_rows(content, slots)
         return compact_json({"log_output": rows, "system_dispatch": {}})
 
     def summarize_day(self, day, memory, instruction):
-        schema = {"type": "object", "properties": {actor: {"type": "string"} for actor in memory},
-                  "required": list(memory), "additionalProperties": False}
-        response_format = {"type": "json_schema", "json_schema": {"name": "daily_memory", "strict": True,
-                                                                "schema": schema}}
-        messages = [{"role": "user", "content": f"第{day}天\n{compact_json(memory)}\n\n{instruction}"}]
+        if not memory:
+            return {}
+        aliases = {actor: (notes.strip().splitlines()[0].rstrip("：:"),) if notes.strip() else ()
+                   for actor, notes in memory.items()}
+        text = f"第{day}天\n{compact_json(memory)}\n\n{instruction}"
+        result = self._named_reply("daily_memory", text, aliases)
+        for actor in [actor for actor in memory if actor not in result]:
+            # An unattributed group response cannot go into an individual journal.
+            individual = f"第{day}天\n{compact_json({actor: memory[actor]})}\n\n{instruction}"
+            result.update(self._named_reply("daily_memory", individual, {actor: aliases[actor]}))
+        return result
+
+    def merge_long_term(self, actor_name, day, existing_long_term, day_summary, instruction) -> str:
+        text = self.chat([{"role": "user", "content": (
+            f"{instruction or ''}\n\n角色：{actor_name}\n第{day}天\n"
+            f"【原有长期记忆】\n{existing_long_term}\n\n【当日摘要】\n{day_summary}"
+        )}])
+        content = clean_model_text(text)
+        result = _named_fields(content, {"long_term": ("长期记忆", "更新后的长期记忆")})
+        return result.get("long_term", "").removeprefix("【长期记忆】").strip()
+
+    def enrich_background(self, description, actors_context, instruction) -> dict[str, str]:
+        aliases = {actor: (context.get("name", ""),) if isinstance(context, dict) else ()
+                   for actor, context in actors_context.items()}
+        if not aliases:
+            return {}
+        text = (f"{instruction}\n\n幕后互动：{description}\n参与者：{compact_json(actors_context)}\n"
+                "每位参与者用第一人称写一到两句记忆。")
+        return self._named_reply("background_memory", text, aliases)
+
+    def generate_rival_persona(self, rival_context) -> dict:
+        aliases = {"bio": ("人物简介", "简介"), "speech_style": ("说话风格", "口吻"),
+                   "relationship_guide": ("关系阶段行为指引", "关系指引")}
+        text = ("依据以下对手的原作性格和当前状态，生成简短的人物简介、说话风格和关系阶段行为指引。\n"
+                + compact_json(rival_context))
+        result = self._named_reply("rival_persona", text, aliases, plain_key="bio")
+        return {key: result.get(key, "") for key in aliases}
+
+    def _named_reply(self, name, text, aliases, *, plain_key=None):
+        keys = "、".join(aliases)
+        messages = [{"role": "user", "content": (
+            f"{text}\n\n请返回 JSON 对象，键为 {keys}，值为正文字符串。"
+            "若以纯文本回复，请逐段使用「键：正文」的格式。"
+        )}]
+        schema = {"type": "object", "properties": {key: {"type": "string"} for key in aliases},
+                  "required": list(aliases), "additionalProperties": False}
+        content = self._structured_chat(messages, name, schema)
+        return _named_fields(content, aliases, plain_key=plain_key)
+
+    def _structured_chat(self, messages, name, schema):
+        response_format = {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
         try:
             text = self.chat(messages, response_format)
         except APIError as exc:
-            if exc.status not in (400, 422):
+            if exc.status not in (400, 404, 422, 501) and not (exc.status is None and "不是有效 JSON" in str(exc)):
                 raise
-            keys = "、".join(memory)
-            text = self.chat([{"role": "system", "content": f"以 JSON 对象返回。键是{keys}，值是各自的总结字符串。"},
-                              *messages])
-        result = json.loads(text)
-        if not isinstance(result, dict):
-            raise APIError("API 未返回按角色区分的每日总结")
-        return result
+            text = self.chat(messages)
+        content = clean_model_text(text)
+        if not content:
+            raise APIError("API 返回了空回复")
+        return content
+
+
+def clean_model_text(text):
+    """Keep the visible answer from reasoning models and fenced responses."""
+    return FENCE.sub("", THINK.sub("", text)).strip(" \t\r\n\ufeff")
+
+
+def _json_value(text):
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        decoder = json.JSONDecoder()
+        for start in re.finditer(r"(?m)^[ \t]*(?=[\[{])", text):
+            try:
+                return decoder.raw_decode(text, start.end())[0]
+            except (ValueError, RecursionError):
+                continue
+        return None
+
+
+def _named_fields(text, aliases, *, plain_key=None):
+    keys = {alias: key for key, names in aliases.items() for alias in (key, *names) if alias}
+    value = _json_value(text)
+    if isinstance(value, dict):
+        return {keys[key]: content for key, raw in value.items() if key in keys
+                and isinstance(raw, str) and (content := clean_model_text(raw))}
+    if len(aliases) == 1:
+        plain_key = next(iter(aliases))
+    if isinstance(value, str):
+        text = clean_model_text(value)
+    sections = {}
+    current = None
+    labels = "|".join(re.escape(key) for key in sorted(keys, key=len, reverse=True))
+    header = re.compile(rf"^(?:#+\s*)?[【「\"']?(?P<key>{labels})[】」\"']?(?:\s*[：:]\s*(?P<body>.*))?$")
+    for line in text.splitlines():
+        line = LIST_MARK.sub("", line.strip()).replace("**", "")
+        if match := header.fullmatch(line):
+            current = keys[match["key"]]
+            body = match["body"] or ""
+            if line.startswith("「"):
+                body = body.removesuffix("」")
+            sections.setdefault(current, []).append(body)
+        elif current is not None:
+            sections[current].append(line)
+    if sections:
+        return {key: content for key, lines in sections.items() if (content := "\n".join(lines).strip())}
+    return {plain_key: text} if plain_key and text else {}
+
+
+def _log_text(value):
+    return FORMAT_TAG.sub("", clean_model_text(value)).strip() if isinstance(value, str) else ""
+
+
+def _reply_rows(content, slots):
+    value = _json_value(content)
+    if isinstance(value, dict) and "error" in value and not any(key in value for key in ("log_output", "dialogue", "action")):
+        err = value["error"]
+        message = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        raise APIError(f"API 返回错误：{message}")
+    structured = isinstance(value, list) or (
+        isinstance(value, dict) and any(key in value for key in ("log_output", "dialogue", "action"))
+    )
+    if isinstance(value, dict):
+        value = value.get("log_output", value)
+    candidates = value if isinstance(value, list) else [value]
+    rows = []
+    for row in candidates:
+        if isinstance(row, dict):
+            dialogue, action = (_log_text(row.get(key)) for key in ("dialogue", "action"))
+            if dialogue or action:
+                entry = {"dialogue": dialogue, "action": action}
+                if isinstance(row.get("speaker"), str) and row["speaker"].strip():
+                    entry["_speaker"] = row["speaker"].strip()
+                rows.append(entry)
+        elif isinstance(row, str):
+            rows.extend(_plain_rows(_log_text(row), slots))
+    if not slots:
+        return []
+    if not rows and not structured:
+        rows = _plain_rows(_log_text(content), slots)
+    if not rows:
+        raise APIError("API 返回了空回复")
+    distinct_speakers = {slot.name for slot in slots if slot.name}
+    if len(distinct_speakers) > 1 and any("_speaker" in row for row in rows):
+        by_speaker = {}
+        unnamed = []
+        for row in rows:
+            clean = {"dialogue": row["dialogue"], "action": row["action"]}
+            speaker = row.get("_speaker")
+            if speaker:
+                by_speaker.setdefault(speaker, []).append(clean)
+            else:
+                unnamed.append(clean)
+        aligned = []
+        for slot in slots:
+            bucket = by_speaker.get(slot.name)
+            if bucket:
+                aligned.append(bucket.pop(0))
+            elif unnamed:
+                aligned.append(unnamed.pop(0))
+            else:
+                raise APIError(f"API 回复缺少「{slot.name}」的对白")
+        leftovers = [*unnamed, *(item for items in by_speaker.values() for item in items)]
+        if leftovers:
+            tail = aligned[-1]
+            for key in ("dialogue", "action"):
+                tail[key] = "\n".join(part for part in (tail[key], *(row[key] for row in leftovers)) if part)
+        return aligned
+    clean_rows = [{"dialogue": row["dialogue"], "action": row["action"]} for row in rows]
+    count = len(slots)
+    if len(clean_rows) > count:
+        tail = {key: "\n".join(row[key] for row in clean_rows[count - 1:] if row[key])
+                for key in ("dialogue", "action")}
+        return [*clean_rows[:count - 1], tail]
+    return clean_rows + [clean_rows[-1]] * (count - len(clean_rows))
 
 
 def _plain_rows(text, slots):
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) != len(slots):
-        raise APIError("API 回复的行数与当前日志不符")
+    names = "|".join(re.escape(name) for name in sorted({slot.name for slot in slots if slot.name},
+                                                         key=len, reverse=True))
+    prefix = re.compile(rf"^(?P<speaker>{names})(?:\s*[：:]\s*|\s+|(?=[「“\"『]))") if names else None
+    before_quote = re.compile(rf"(?P<speaker>{names})\s*[：:]?\s*$") if names else None
+    text = QUOTE.sub(lambda match: " ".join(match[0].splitlines()), text)
     rows = []
-    for slot, line in zip(slots, lines):
-        body = line.removeprefix(slot.name).strip()
-        match = re.fullmatch(r"「(.+?)」(.+)", body)
-        if not match:
-            raise APIError("API 回复缺少对应的对白和动作")
-        rows.append({"dialogue": match[1].strip("'"), "action": match[2].strip()})
+    explicit = False
+    for line in text.splitlines():
+        line = LIST_MARK.sub("", line.strip())
+        if not line:
+            continue
+        named = prefix.match(line) if prefix else None
+        speaker = named["speaker"] if named else ""
+        if named:
+            line = line[named.end():].strip()
+        quotes = list(QUOTE.finditer(line))
+        if quotes:
+            leading = line[:quotes[0].start()].strip()
+            quote_speaker = speaker
+            for index, match in enumerate(quotes):
+                dialogue = next(part for part in match.groups() if part is not None).strip().strip("'")
+                following = line[match.end():quotes[index + 1].start()] if index + 1 < len(quotes) else line[match.end():]
+                next_speaker = ""
+                if before_quote and index + 1 < len(quotes):
+                    found = before_quote.search(following)
+                    if found:
+                        next_speaker = found["speaker"]
+                        following = following[:found.start()]
+                action = " ".join(part for part in (leading, following.strip()) if part)
+                if dialogue or action:
+                    item = {"dialogue": dialogue, "action": action}
+                    if quote_speaker:
+                        item["_speaker"] = quote_speaker
+                    rows.append(item)
+                    explicit = True
+                leading = ""
+                quote_speaker = next_speaker
+        elif line:
+            marked_action = ACTION_LINE.fullmatch(line)
+            action = bool(marked_action or ACTION_START.match(line))
+            if marked_action:
+                line = next(part for part in marked_action.groups() if part is not None).strip()
+            if rows and not named and (explicit or action):
+                key = "action" if action else "dialogue"
+                rows[-1][key] = "\n".join(part for part in (rows[-1][key], line) if part)
+            else:
+                action_only = marked_action or (action and named)
+                item = {"dialogue": "" if action_only else line, "action": line if action_only else ""}
+                if speaker:
+                    item["_speaker"] = speaker
+                rows.append(item)
+                explicit = bool(named)
     return rows

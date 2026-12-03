@@ -42,16 +42,18 @@ def _presence(before, after, names):
             continue
         previous = before.get(actor)
         current_company = _company(after, actor, room)
-        previous_company = _company(before, actor, previous)
+        previous_company = _company(before, actor, previous) if previous != before.get("pc") else set()
         parts = []
         if previous != room and (origin := room_label(previous)):
             parts.append(f"从{origin}来到{place}")
-        if current_company and (previous != room or current_company != previous_company):
+        new_company = current_company and (previous != room or current_company != previous_company)
+        if new_company:
             parts.append("与" + "、".join(_name(names, peer) for peer in sorted(current_company)) + "同处")
         elif previous == room and previous_company and not current_company:
             parts.append("此时独处")
         if parts:
-            yield actor, place, "，".join(parts) + "。"
+            with_rival = bool(new_company and (actor == "rival" or "rival" in current_company))
+            yield actor, room, place, "，".join(parts) + "。", with_rival
 
 
 def _new_notes(before, after):
@@ -85,8 +87,8 @@ def _rival_actions(before, after, rooms_before, rooms_after, names, catalog):
         place = room_label(current_room) if current_room == _shared_room(rooms_before, actor, "rival") else ""
         sender, receiver = (actor, "rival") if match["direction"] == "から" else ("rival", actor)
         sent, received = RIVAL_ACTIONS[match["action"]]
-        yield sender, day, time, place, sent.format(other=_name(names, receiver))
-        yield receiver, day, time, place, received.format(other=_name(names, sender))
+        yield day, time, place, {sender: sent.format(other=_name(names, receiver)),
+                                 receiver: received.format(other=_name(names, sender))}
 
 
 def _friend_chats(before, after, rooms_after, names):
@@ -101,16 +103,34 @@ def _friend_chats(before, after, rooms_after, names):
             if same_slot and peer in previous.get(actor, {}).get("chat_with_slot", []):
                 continue
             room = _shared_room(rooms_after, actor, peer)
-            for participant, other in ((actor, peer), (peer, actor)):
-                yield participant, room_label(room), f"与{_name(names, other)}交谈。"
+            yield room_label(room), {actor: f"与{_name(names, peer)}交谈。", peer: f"与{_name(names, actor)}交谈。"}
+
+
+def _event(kind, important, day, time, place, per_actor, names):
+    return {"kind": kind, "important": important, "actors": tuple(per_actor), "day": int(day), "time": time,
+            "place": place, "summary": "".join(_name(names, actor) + action for actor, action in per_actor.items()),
+            "per_actor": per_actor}
+
+
+def background_events(record, names, catalog):
+    before, after = record["state_before"], record["state_after"]
+    rooms_before, rooms_after = _rooms(before), _rooms(after)
+    events = [_event("rival_action", True, day, time, place, per_actor, names)
+              for day, time, place, per_actor in _rival_actions(before, after, rooms_before, rooms_after, names, catalog)]
+    if after.get("day") is None:
+        return events
+    day, time = after["day"], SLOTS.get(after.get("slot"), "")
+    presence = {}
+    for actor, room, place, action, important in _presence(rooms_before, rooms_after, names):
+        presence.setdefault((important, room if important else actor, place), {})[actor] = action
+    events.extend(_event("presence", important, day, time, place, per_actor, names)
+                  for (important, _, place), per_actor in presence.items())
+    events.extend(_event("friend_chat", True, day, time, place, per_actor, names)
+                  for place, per_actor in _friend_chats(before, after, rooms_after, names))
+    return events
 
 
 def background_activity(record, names, catalog):
-    before, after = record["state_before"], record["state_after"]
-    rooms_before, rooms_after = _rooms(before), _rooms(after)
-    yield from _rival_actions(before, after, rooms_before, rooms_after, names, catalog)
-    if after.get("day") is not None:
-        for actor, place, action in _presence(rooms_before, rooms_after, names):
-            yield actor, after["day"], SLOTS.get(after.get("slot"), ""), place, action
-        for actor, place, action in _friend_chats(before, after, rooms_after, names):
-            yield actor, after["day"], SLOTS.get(after.get("slot"), ""), place, action
+    for event in background_events(record, names, catalog):
+        for actor, action in event["per_actor"].items():
+            yield actor, event["day"], event["time"], event["place"], action

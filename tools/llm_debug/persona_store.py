@@ -19,7 +19,7 @@ BACKGROUND_API_MODES = ("important_only", "all", "template_only")
 DEFAULT_CONFIG = {
     "version": 1,
     "background_api_mode": "important_only",
-    "auto_retry_on_error": True,
+    "auto_retry_on_error": False,
     "system_prompts": {
         "heroine": (
             "请你完全沉浸地扮演{char}进行角色扮演对话。因为异变，你和其他三位幻想乡的女性以及两位陌生男性"

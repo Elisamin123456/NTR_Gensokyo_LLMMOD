@@ -5,22 +5,27 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from threading import Lock
 
-from .event_hook import EventHookReader, split_event
-from .character_memory import CharacterMemory, accept, remove_reply, stage, stage_background
+from .api_client import APIError
+from .background_activity import background_events
+from .character_memory import CharacterMemory, accept, format_journal, remove_reply, stage, stage_background
 from .custom_prompt import EMPTY as EMPTY_CUSTOM, CustomPrompt
+from .event_hook import EventHookReader, split_event
 from .json_protocol import parse_json
-from .prompt_debug import load_character_catalog
 from .model_prompt import build_model_prompt
+from .persona_store import ACTOR_LABELS, ALL_ACTORS, PersonaStore
+from .prompt_debug import load_character_catalog
 from .prompt_interpreter import interpret_hook, interpret_response, sample_response
 from .prompt_scheduler import MODULE_ORDER, compact_json, hook_blocks
-from .role_context import HERO_NAMES, role_blocks
+from .role_context import role_blocks
 
 
 SAVE_ROOT = Path(__file__).resolve().parent / ".local" / "mod_saves"
 DEFAULT_SAVE_ID = "debug"
 HOOK_BLOCKS = ("event", "state", "output_format")
 SESSION_BLOCKS = (*HOOK_BLOCKS, "memory", "input")
+CHECKPOINT_LOCK = Lock()
 
 
 def save_directory(root, save_id):
@@ -52,9 +57,14 @@ def _seal_checkpoint(path, data):
         stream.flush()
         os.fsync(stream.fileno())
     try:
-        os.link(temporary, path)
-    except FileExistsError:
-        pass
+        with CHECKPOINT_LOCK:
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                pass
+            except PermissionError:
+                if not path.exists():
+                    temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -109,6 +119,9 @@ class SavePromptScheduler:
         self.memory_epoch = 0
         self.directory = save_directory(root, save_id)
         self.custom_prompt = CustomPrompt(self.directory / "custom_prompt.json")
+        self.persona_store = PersonaStore(self.directory / "debug_config.json")
+        self.pending_background = []
+        self._background_lock = Lock()
         self.start_session()
 
     def start_session(self):
@@ -216,7 +229,9 @@ class SavePromptScheduler:
         return blocks
 
     def restore(self, key, state):
-        self.memory_epoch += 1
+        with self._background_lock:
+            self.memory_epoch += 1
+            self.pending_background.clear()
         self.pending = {}
         self.history = []
         self.day = int(state.get("day", 1))
@@ -273,39 +288,62 @@ class SavePromptScheduler:
     def summarize_days(self, api_client):
         failures = []
         names = self._character_names()
+        prompts = self.persona_store.load()["system_prompts"]
+
+        def merge(_actor, name, day, existing, summary, instruction):
+            return api_client.merge_long_term(name, day, existing, summary, instruction)
+
         for day, actors in sorted(self.summary_due().items()):
             self.summary_attempted.add(day)
             try:
-                self.character_memory.summarize_day(day, actors, names, api_client.summarize_day)
+                self.character_memory.summarize_day(day, actors, names, api_client.summarize_day,
+                                                    prompts["daily_summary"], merge, prompts["long_term_merge"])
             except (OSError, ValueError) as exc:
                 failures.append(f"第{day}天：{exc}")
         return "\n".join(failures)
 
     def _character_names(self):
         return {actor: self.catalog.get(actor, {}).get("profile", {}).get("name") or name
-                for actor, name in HERO_NAMES.items()}
+                for actor, name in ACTOR_LABELS.items()}
 
     def custom_values(self, actor):
-        if actor != "global" and actor not in HERO_NAMES:
+        if actor != "global" and actor not in ALL_ACTORS:
             raise ValueError("未知的自定义配置页面")
         values = {"actor": actor, **self.custom_prompt.sections().get(actor, EMPTY_CUSTOM)}
-        if actor in HERO_NAMES:
-            name = self.catalog.get(actor, {}).get("profile", {}).get("name") or HERO_NAMES[actor]
-            values["memory"] = self.character_memory.current(actor, name, self.day)
-            values["revision"] = hashlib.sha256(compact_json([self.session_dir.name, self.memory_epoch, self.day, values["memory"]])
-                                                .encode("utf-8")).hexdigest()
+        if actor in ALL_ACTORS:
+            name = self._character_names()[actor]
+            journal = self.character_memory.get(actor)
+            values["long_term"] = journal["long_term"]
+            values["memory"] = format_journal({**journal, "long_term": ""}, name, day=self.day)
+            revision = [self.session_dir.name, self.memory_epoch, self.day, values["memory"], values["long_term"]]
+            values["revision"] = hashlib.sha256(compact_json(revision).encode("utf-8")).hexdigest()
         return values
 
     def save_custom(self, request):
-        actor = request["actor"]
-        current = self.custom_values(actor)
-        if actor in HERO_NAMES and request.get("revision") != current["revision"]:
-            raise ValueError("当前记忆已更新，重新打开此页后再保存。")
-        if actor in HERO_NAMES and request["memory"] != current["memory"]:
-            name = self.catalog.get(actor, {}).get("profile", {}).get("name") or HERO_NAMES[actor]
-            self.character_memory.edit(actor, name, self.day, request["memory"])
-        self.custom_prompt.set(actor, request["prefix"], request["suffix"])
-        return self.custom_values(actor)
+        with self._background_lock:
+            actor = request["actor"]
+            current = self.custom_values(actor)
+            if actor in ALL_ACTORS:
+                if request.get("revision") != current["revision"]:
+                    raise ValueError("当前记忆已更新，重新打开此页后再保存。")
+                memory = request.get("memory", current["memory"])
+                if memory != current["memory"]:
+                    self.character_memory.edit(actor, self._character_names()[actor], self.day, memory)
+                if "long_term" in request and request["long_term"] != current["long_term"]:
+                    self.character_memory.set_long_term(actor, request["long_term"])
+            self.custom_prompt.set(actor, request["prefix"], request["suffix"])
+            return self.custom_values(actor)
+
+    def memory_tiers(self, actor) -> dict:
+        if actor not in ALL_ACTORS:
+            raise ValueError("未知的记忆角色")
+        return self.character_memory.get_tiers(actor, self._character_names()[actor], self.day)
+
+    def save_memory_tiers(self, actor, long_term, summaries_text, today_text) -> None:
+        if actor not in ALL_ACTORS:
+            raise ValueError("未知的记忆角色")
+        self.character_memory.save_tiers(actor, self._character_names()[actor], self.day,
+                                        long_term, summaries_text, today_text)
 
     def capture(self, record, *, enabled=False, raw_input="", api_client=None):
         parts = split_event(record)
@@ -320,12 +358,21 @@ class SavePromptScheduler:
             _replace_text(self.blocks_dir / f"{name}.json", compact_json(data))
         _replace_text(self.blocks_dir / "input.json", compact_json(generated["input"]))
 
-        profiles = role_blocks(event, record)
-        for name, text in profiles.items():
-            _replace_text(self.blocks_dir / f"{name}.json", compact_json(text))
         for staged, sources in stage_background(event, record, self.catalog):
             self.character_memory.append(staged, sources)
-        summary_error = self.summarize_days(api_client) if api_client else ""
+        mode = self.persona_store.load()["background_api_mode"]
+        if mode != "template_only":
+            activities = background_events(record, event.names, self.catalog)
+            with self._background_lock:
+                self.pending_background.extend(
+                    {**activity, "epoch": self.memory_epoch, "source": f"{event_id}:background-api:{index}",
+                     "names": event.names, "character_context": record.get("character_context", {})}
+                    for index, activity in enumerate(activities) if mode == "all" or activity["important"]
+                )
+        profiles = role_blocks(event, record, self.persona_store)
+        for name, text in profiles.items():
+            _replace_text(self.blocks_dir / f"{name}.json", compact_json(text))
+        summary_error = self.summarize_days(api_client) if api_client is not None and not active else ""
         blocks = self._prompt_blocks(event, generated, profiles)
         for name in ("pre_input", "post_input"):
             _replace_text(self.blocks_dir / f"{name}.json", compact_json(blocks[name]))
@@ -333,20 +380,74 @@ class SavePromptScheduler:
         return self._complete(record, parts, event, payload, raw_input.strip(), active, api_client,
                               summary_error=summary_error)
 
+    def drain_background_queue(self) -> list[dict]:
+        with self._background_lock:
+            events, self.pending_background = self.pending_background, []
+            return events
+
+    def enrich_background_batch(self, events, api_client) -> str:
+        failures = []
+        batch_epoch = self.memory_epoch
+        for activity in events:
+            try:
+                with self._background_lock:
+                    epoch = activity.get("epoch", batch_epoch)
+                    if epoch != self.memory_epoch:
+                        continue
+                    config = self.persona_store.load()
+                    mode = config.get("background_api_mode", "important_only")
+                    if mode == "template_only" or (mode == "important_only" and not activity.get("important")):
+                        continue
+                    names = {**self._character_names(), **activity.get("names", {})}
+                    snapshot = activity.get("character_context", {})
+                    context = {}
+                    for actor in activity["actors"]:
+                        persona = dict(config["characters"][actor])
+                        native = snapshot.get(actor, {})
+                        if actor == "rival":
+                            presets = persona.pop("personality_presets", {})
+                            persona["personality_guide"] = presets.get(native.get("性格"), "")
+                        context[actor] = {"name": names[actor], "persona": persona, "state": native,
+                                          "long_term": self.character_memory.get_long_term(actor)}
+                where = activity["time"] + activity["place"]
+                description = f'第{activity["day"]}天{where}，{activity["summary"]}'
+                replies = api_client.enrich_background(description, context, config["system_prompts"]["background"])
+                if not isinstance(replies, dict):
+                    raise ValueError("API 未返回按角色区分的后台记忆")
+                source = activity.get("source") or "background-api:" + hashlib.sha256(
+                    compact_json(activity).encode("utf-8")).hexdigest()
+                staged = {}
+                missing = []
+                for actor in context:
+                    text = replies.get(actor)
+                    if not isinstance(text, str) or not text.strip():
+                        missing.append(actor)
+                        continue
+                    staged[actor] = {"day": activity["day"], "time": activity["time"], "place": activity["place"],
+                                     "user": names.get("pc") or "玩家", "event": "", "input": "",
+                                     "background_enrichment_id": source,
+                                     "replies": [{"source": source, "action": text.strip(), "dialogue": ""}]}
+                with self._background_lock:
+                    if epoch != self.memory_epoch:
+                        continue
+                    self.character_memory.append(staged, (source,))
+                if missing:
+                    failures.append(f"第{activity['day']}天 {activity['kind']}：缺少 {'、'.join(missing)} 的后台记忆")
+            except Exception as exc:
+                failures.append(f"第{activity.get('day', '?')}天 {activity.get('kind', '后台互动')}：{exc or type(exc).__name__}")
+        return "\n".join(failures)
+
     def _prompt_blocks(self, event, generated, profiles):
         return {**self.read_blocks(), **generated, **profiles, "memory": self.character_memory.prompt(event),
                 **self.custom_prompt.around(event)}
 
     def regenerate(self, record, previous, request, *, enabled=True, api_client=None):
         self.discard_reply(request["event_id"])
-        parts = split_event(record) if isinstance(previous, dict) else previous.parts
+        parts = previous.parts if isinstance(previous, LiveTurn) else split_event(record)
         event = interpret_hook(parts, self.catalog, replace_log=True)
         text = record["player_input"].strip()
-        if isinstance(previous, dict):
-            blocks = self._prompt_blocks(event, hook_blocks(event, text), role_blocks(event, record))
-            payload = build_model_prompt(event, blocks)
-        else:
-            payload = previous.payload
+        blocks = self._prompt_blocks(event, hook_blocks(event, text), role_blocks(event, record, self.persona_store))
+        payload = build_model_prompt(event, blocks)
         return self._complete(record, parts, event, payload, text, enabled, api_client, attempt=request["attempt"])
 
     def discard_reply(self, event_id):
@@ -363,7 +464,12 @@ class SavePromptScheduler:
         if active:
             try:
                 if api_client is not None:
-                    raw = api_client.reply(event, payload, ())
+                    try:
+                        raw = api_client.reply(event, payload, ())
+                    except APIError:
+                        if not self.persona_store.load()["auto_retry_on_error"]:
+                            raise
+                        raw = api_client.reply(event, payload, ())
                 elif self.model is not None:
                     raw = self.model(payload)
                 elif self.allow_mock:
@@ -372,13 +478,13 @@ class SavePromptScheduler:
                     raise ValueError("请在「LLM API」设置中连接并选择模型")
                 result = interpret_response(event, raw)
                 response = parse_json(raw)
-            except (OSError, ValueError) as exc:
-                result["error"] = str(exc)
+            except Exception as exc:
+                result["error"] = str(exc) or type(exc).__name__
             segments = result["log_output"]["segments"] if response and api_client is not None else []
         else:
             segments = []
         native = stage(event, text)
-        if record.get("replace_requested") or segments:
+        if record.get("replace_requested") or segments or (active and api_client is not None and "error" in result):
             for entry in native.values():
                 entry["fallback_event_id"] = event_id
             self.pending[event_id] = {"玩家说": text, "day": int(record["state_after"].get("day", self.day)),

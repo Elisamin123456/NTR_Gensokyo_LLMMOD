@@ -27,3 +27,13 @@ python -X utf8 -m tools.llm_debug.build_release --original '..\ふしだら幻�
 ```
 
 输出到 `tools/llm_debug/.local/release/modsetup.exe`。将该文件放回原作目录运行。安装器可用 `--quiet` 执行无窗口安装。两个安装后的启动器都支持 `--verify --quiet`，验收结果写入 `.llm_mod/userdata/verify-play.json` 或 `.llm_mod/userdata/verify-debug.json`。普通入口的验收会先通过原作默认启动流程确认标题画面，再检查日志功能。
+
+## 社区版 `.pck` 导出（推荐社区分发）
+
+为避免社区对 `.exe` 安装包的顾虑，可使用内置的 Godot 4 `.pck`（GDPC v2）打包器导出仅包含 Mod Hook 脚本的纯 `.pck` 文件（不含原作资源、不含可执行程序）：
+
+```powershell
+python -X utf8 -m tools.llm_debug.setup_runtime --build-pck tools/llm_debug/.local/publish/ntr_gensokyo_llm_mod.pck
+```
+
+也可以直接在 Debugger 的「Debug 空间」点击「导出社区 .pck Mod」一键生成。该 `.pck` 为增量补丁包（Overlay / Patch PCK，不含 `project.binary`），需通过社区 Mod 加载器或 Godot `ProjectSettings.load_resource_pack("ntr_gensokyo_llm_mod.pck")` 挂载到原作运行环境中，不能直接用 `--main-pack` 替代原作主包启动。

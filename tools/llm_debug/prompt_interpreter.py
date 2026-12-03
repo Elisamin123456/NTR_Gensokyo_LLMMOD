@@ -29,7 +29,8 @@ class LogSlot:
     name: str
 
     def format(self, action, dialogue):
-        return f"{self.name}「'{dialogue}'」{action}"
+        speech = f"{self.name}「'{dialogue}'」"
+        return speech + action if action else speech
 
 
 @dataclass(frozen=True)
@@ -287,8 +288,8 @@ def interpret_response(event, raw_response):
     segments = []
     for slot, row in zip(slots, rows):
         if (not isinstance(row, dict) or set(row) != {"dialogue", "action"} or
-                any(not isinstance(text, str) or not text.strip() or FORMAT_TAG.search(text)
-                    for text in row.values())):
+                any(not isinstance(text, str) or FORMAT_TAG.search(text) for text in row.values()) or
+                not any(text.strip() for text in row.values())):
             raise ProtocolError("回复字段或正文与输出格式不匹配")
         segments.append({"source_log_id": slot.source_log_id, "speaker_id": slot.speaker_id,
                          "text": slot.format(**row)})

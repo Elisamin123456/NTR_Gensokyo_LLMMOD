@@ -224,19 +224,9 @@ func _on_turn_surface(turn: Dictionary) -> bool:
 	return true
 
 func _can_retry() -> bool:
-	if not enabled or not _waiting.is_empty() or _latest_turn.is_empty() or not _on_turn_surface(_latest_turn):
+	if not enabled or not _waiting.is_empty() or _latest_turn.is_empty():
 		return false
-	var turn := _latest_turn
-	if turn.day <= _closed_day or turn.day != int(_state.get("day")):
-		return false
-	if turn.has("scene_generation"):
-		return true
-	if turn.anchor != null and not _rows.has(turn.anchor):
-		return false
-	for source in turn.sources:
-		if source != turn.extra.source_log_id and not turn.rows.any(func(row): return row.source_log_id == source and _rows.has(row)):
-			return false
-	return true
+	return _latest_turn.day > _closed_day and _latest_turn.day == int(_state.get("day"))
 
 func _retry_reply() -> void:
 	_sync_source()
@@ -254,7 +244,8 @@ func _wait_for_reply(pending: Dictionary) -> void:
 	pending.deadline = Time.get_ticks_msec() + (API_WAIT_MSEC if _call_api else WAIT_MSEC)
 	_waiting[pending.sequence] = pending
 	if pending.has("scene_generation"):
-		_show_scene_log("…")
+		if _on_turn_surface(pending):
+			_show_scene_log("…")
 		return
 	var first := true
 	for row in pending.rows:
@@ -351,6 +342,8 @@ func tick(before_reply: Callable) -> Array:
 			if reply is Dictionary and reply.get("event_id") == pending.event_id and reply.get("lines") is Dictionary:
 				before_reply.call()
 				applied.append(_finish_reply(pending, reply.lines, str(reply.get("error", ""))))
+			else:
+				applied.append(_finish_reply(pending, {}, "回复格式无效"))
 		if _waiting.has(sequence) and Time.get_ticks_msec() >= int(pending.deadline):
 			applied.append(_finish_reply(pending, {}, "等待回复超时"))
 	if is_instance_valid(regenerate_button):
@@ -363,8 +356,9 @@ func _finish_reply(pending: Dictionary, lines: Dictionary, error: String) -> Dic
 	var sources := _release(pending.sequence, lines)
 	if pending.sequence == _latest_turn.get("sequence"):
 		pending.sources = sources
-		if _on_turn_surface(pending):
-			_show_reply_error(error)
+		if error.is_empty() and not lines.is_empty() and sources.is_empty():
+			error = "回复无法应用到当前日志"
+		_show_reply_error(error)
 		if sources.is_empty() and error.is_empty():
 			_latest_turn = {}
 	return _ack(pending, sources)

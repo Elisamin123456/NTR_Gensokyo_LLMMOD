@@ -96,7 +96,13 @@ def main():
     parser.add_argument("--keep-pack", action="store_true", help="Keep the previously generated resource pack")
     parser.add_argument("--no-event-hook", action="store_true", help="Build the original baseline pack without an observer")
     parser.add_argument("--install-local", type=Path, metavar="EXTRACTED")
+    parser.add_argument("--build-pck", type=Path, metavar="OUTPUT_PCK",
+                        help="Build a standalone community Godot 4 .pck containing only Mod hooks")
     args = parser.parse_args()
+    if args.build_pck is not None:
+        from .pck_builder import build_mod_pck
+        print(json.dumps(build_mod_pck(args.build_pck.resolve()), ensure_ascii=False, indent=2))
+        return
     if args.install_local is not None:
         install_local_game(args.install_local.resolve(), PROJECT_ROOT)
         return

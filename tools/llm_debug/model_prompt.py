@@ -67,6 +67,18 @@ def build_model_prompt(event, blocks):
         if isinstance(blocks.get(name), str):
             prompt[name] = blocks[name]
     prompt["event"] = f"当前事件：{user}{recipient}进行{action}"
+    reference = []
+    for message in event.messages:
+        for row in message.evidence:
+            if row["kind"] == "dialogue":
+                reference.append(f'{row["name"]}「{row["text"]}」')
+            elif row["kind"] == "narration" and row.get("actor_id"):
+                reference.append(row["text"])
+    if reference:
+        voice = "；".join(reference)
+        if len(voice) > 400:
+            voice = voice[:399] + "…"
+        prompt["event"] += "\n原作本轮语气/意图参考：" + voice
     prompt["state"] = "\n".join(state_text)
     prompt["input"] = blocks["input"]
     prompt["output_format"] = blocks["output_format"]["text"]

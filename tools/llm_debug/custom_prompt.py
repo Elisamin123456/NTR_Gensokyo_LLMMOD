@@ -2,7 +2,8 @@
 import json
 
 from .api_client import write_json
-from .role_context import HERO_NAMES, actors_for
+from .persona_store import ALL_ACTORS
+from .role_context import actors_for
 
 
 EMPTY = {"prefix": "", "suffix": ""}
@@ -16,7 +17,7 @@ class CustomPrompt:
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
 
     def set(self, actor, prefix, suffix):
-        if actor != "global" and actor not in HERO_NAMES:
+        if actor != "global" and actor not in ALL_ACTORS:
             raise ValueError("未知的自定义配置页面")
         sections = self.sections()
         sections[actor] = {"prefix": prefix, "suffix": suffix}
