@@ -56,7 +56,7 @@ func _run() -> void:
 	await _settings_finished(api)
 	var pages: TabContainer = api.get("_custom_tabs")
 	var forms: Dictionary = api.get("_forms")
-	if not pages.is_visible_in_tree() or pages.get_tab_count() != 5:
+	if not pages.is_visible_in_tree() or pages.get_tab_count() != 6:
 		push_error("Custom pages missing from native options")
 		quit(1)
 		return

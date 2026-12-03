@@ -1,7 +1,8 @@
 """Build role prompts from editable personas and native descriptions."""
 from pathlib import Path
 
-from .persona_store import ACTOR_LABELS, DEFAULT_CONFIG
+from .persona_store import (ACTOR_LABELS, DEFAULT_CONFIG, PRESET_OVERRIDES, effective_character,
+                            infer_trait_preset as _infer_preset_from_traits)
 from .prompt_interpreter import log_slots
 
 
@@ -20,12 +21,6 @@ def actors_for(event):
     return tuple(dict.fromkeys(speakers))
 
 
-PRESET_GUIDES = {
-    "专一": "一心想着一个人，不和恋人以外的人上床；嫉妒心强，耐得住寂寞，对心仪对象忠诚专一。",
-    "容易随波逐流": "感情容易动摇转移，寂寞或被温柔对待时极易顺从；身体敏感，容易被带偏并主动靠过来。",
-    "碧池": "贞操观开放，和谁都能上床且毫无愧疚；容易动心、性欲强、会主动挑逗邀请，不会嫉妒。",
-}
-
 TRAIT_OVERRIDES = {
     ("贞操观念", "和谁都能上床"): "对身体接触和亲密行为极为开放，即使非恋人也乐于接受，毫无愧疚感",
     ("贞操观念", "看心情"): "气氛合适或心情好时就会顺势接受亲密邀请",
@@ -43,31 +38,8 @@ TRAIT_OVERRIDES = {
 }
 
 
-def _infer_preset_from_traits(raw_traits):
-    if not isinstance(raw_traits, dict) or not raw_traits:
-        return ""
-    chastity = str(raw_traits.get("chastity", ""))
-    fickle = str(raw_traits.get("fickleness", ""))
-    initiative = str(raw_traits.get("initiative", ""))
-    jealousy = str(raw_traits.get("jealousy", ""))
-    libido = str(raw_traits.get("libido", ""))
-    loneliness = str(raw_traits.get("loneliness", ""))
-    if chastity in ("any", "loose", "open") and (
-        initiative in ("carnivore", "aggressive") or libido in ("insatiable", "high") or jealousy in ("indifferent", "none")
-    ):
-        return "碧池"
-    if fickle in ("fickle", "flighty") and loneliness in ("lonely", "needy") and chastity in ("moody", "any", "loose"):
-        return "容易随波逐流"
-    if fickle == "devoted" and chastity in ("lover_only", "cautious") and jealousy in ("jealous", "possessive"):
-        return "专一"
-    return ""
-
-
-def _live_trait_directive(sheet, raw_traits):
-    preset = str(sheet.get("当前性格预设", "")).strip() or _infer_preset_from_traits(raw_traits)
-    notes = []
-    if preset in PRESET_GUIDES:
-        notes.append(f"当前性格预设为「{preset}」：{PRESET_GUIDES[preset]}")
+def _live_trait_directive(sheet, preset):
+    notes = [f"当前性格预设为「{preset}」"] if preset in PRESET_OVERRIDES else []
     for (label, value), desc in TRAIT_OVERRIDES.items():
         if sheet.get(label) == value:
             notes.append(f"{label}={value}（{desc}）")
@@ -76,7 +48,7 @@ def _live_trait_directive(sheet, raw_traits):
         notes.append(f"当前特殊状态：{special}")
     if not notes:
         return ""
-    return "以下为本局实时生效的原作性格与状态机制，对话态度必须严格服从，不得与机制割裂：" + "；".join(notes)
+    return "本局实时生效的原作性格与状态机制：" + "；".join(notes)
 
 
 def role_blocks(event, record, persona_store=None):
@@ -91,14 +63,21 @@ def role_blocks(event, record, persona_store=None):
         name = event.names.get(entity) or ACTOR_LABELS[entity]
         system = config["system_prompts"]["rival" if entity == "rival" else "heroine"]
         systems.append(system.replace("{char}", name))
-        sheet = observed.get(entity, {})
-        persona = config["characters"][entity]
+        sheet = dict(observed.get(entity, {}))
+        preset = ""
+        if entity != "rival":
+            raw_traits = heroine_states.get(entity, {}).get("traits")
+            observed_preset = sheet.pop("当前性格预设", "")
+            preset = _infer_preset_from_traits(raw_traits) if isinstance(raw_traits, dict) else observed_preset
+            if preset in PRESET_OVERRIDES or config["custom_overrides"].get(entity):
+                sheet.pop("性格类型", None)
+        persona = (persona_store.effective_character(entity, preset) if persona_store is not None
+                   else effective_character(config, entity, preset))
         settings = [("角色定位", persona.get("archetype")), ("人物简介", persona.get("bio"))]
         if entity == "rival":
             settings.append(("性格指引", persona.get("personality_presets", {}).get(sheet.get("性格"))))
         else:
-            raw_traits = heroine_states.get(entity, {}).get("traits", {}) if isinstance(heroine_states, dict) else {}
-            directive = _live_trait_directive(sheet, raw_traits)
+            directive = _live_trait_directive(sheet, preset)
             if directive:
                 settings.append(("当前生效的原作机制性格指引", directive))
         settings.extend((("说话风格与称呼", persona.get("speech_style")),

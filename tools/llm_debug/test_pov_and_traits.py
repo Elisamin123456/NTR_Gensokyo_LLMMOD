@@ -91,9 +91,9 @@ class PovAndTraitsTests(unittest.TestCase):
                     "room": "living",
                     "self": {"asleep": False, "day_sleep": False},
                     "traits": {
-                        "chastity": "any",
+                        "chastity": "loose",
                         "fickleness": "fickle",
-                        "initiative": "carnivore",
+                        "initiative": "aggressive",
                         "jealousy": "indifferent",
                         "libido": "insatiable",
                     },
@@ -114,6 +114,8 @@ class PovAndTraitsTests(unittest.TestCase):
         self.assertIn("碧池", blocks["character"])
         self.assertIn("和谁都能上床", blocks["character"])
         self.assertIn("催眠中", blocks["character"])
+        self.assertNotIn("一途专情", blocks["character"])
+        self.assertNotIn("独占欲与嫉妒心强", blocks["character"])
 
     def test_knowledge_sighting_diff_creates_background_pov_event(self):
         before = _record()["state_before"]

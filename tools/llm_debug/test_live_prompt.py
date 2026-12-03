@@ -1,4 +1,5 @@
 """Verify the file-backed path used by the Debugger's Hook poll."""
+from concurrent.futures import Future
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -11,11 +12,14 @@ from unittest.mock import Mock, patch
 from .api_client import APIError, write_json
 from .api_settings import SettingsBridge
 from .app import Debugger, publish_turn
+from .debug_workspace import DebugWorkspace
 from .event_hook import EventHookReader
 from .live_prompt import SavePromptScheduler, _seal_checkpoint
+from .persona_store import DEFAULT_CONFIG, PRESET_OVERRIDES, infer_trait_preset
 from .prompt_interpreter import sample_response
 from .prompt_scheduler import MODULE_ORDER, compact_json
 from .test_prompt_pipeline import CATALOG, FEEDBACK, recorded_event
+from .test_pov_and_traits import CATALOG as HERO_CATALOG, _record as heroine_record
 
 
 def next_record(sequence):
@@ -329,6 +333,202 @@ class LivePromptTests(unittest.TestCase):
             self.assertEqual(scheduler.custom_prompt.sections()["rival"]["prefix"], "更新前缀")
 
 
+class CustomSyncTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.root = Path(directory)
+        self.hook = EventHookReader(self.root)
+        self.scheduler = SavePromptScheduler(self.root, "game", catalog=HERO_CATALOG)
+        self.scheduler.bind(self.hook)
+        self.bridge = SettingsBridge(self.root / "settings.json")
+        self.addCleanup(self.bridge.pool.shutdown)
+        self.token = 0
+
+    def request(self, operation, actor, **fields):
+        self.token += 1
+        token = str(self.token)
+        write_json(self.root / "api_settings_request.json",
+                   {"operation": operation, "id": token, "actor": actor, **fields})
+        changed = self.bridge.poll_game(self.hook, self.scheduler)
+        reply = self.root / f"api_settings_{token}.json"
+        return changed, json.loads(reply.read_bytes()) if reply.is_file() else None
+
+    def workspace(self):
+        workspace = DebugWorkspace.__new__(DebugWorkspace)
+        workspace._get_scheduler = lambda: self.scheduler
+        for attr in ("active_preset_label", "archetype_entry", "bio_box", "style_box", "rel_box", "cap_box",
+                     "rival_preset_frame", "ai_rival_btn", "status_var", "refresh_memory_tab", "_load_system_tab"):
+            setattr(workspace, attr, Mock())
+        workspace.char_actor = Mock()
+        workspace.char_actor.get.return_value = "reimu"
+        workspace.character_wrappers = {key: Mock() for key in ("prefix", "suffix")}
+        return workspace
+
+    def test_title_restart_refresh_and_model_prompt_use_live_preset(self):
+        devoted = {"chastity": "cautious", "fickleness": "devoted", "jealousy": "possessive"}
+        easy = {"chastity": "moody", "fickleness": "easy", "loneliness": "needy"}
+        loose = {"chastity": "loose", "initiative": "aggressive", "fickleness": "easy", "loneliness": "needy"}
+        self.assertEqual(infer_trait_preset({"chastity": "loose", "libido": "high"}), "")
+        self.assertEqual(infer_trait_preset({"chastity": "loose", "libido": "insatiable"}), "碧池")
+        self.assertEqual(infer_trait_preset({"chastity": "loose", "jealousy": "indifferent"}), "碧池")
+        self.assertEqual(infer_trait_preset({"chastity": "any", "initiative": "aggressive"}), "")
+        self.assertEqual(infer_trait_preset({"chastity": "moody", "fickleness": "flighty", "loneliness": "lonely"}), "")
+
+        workspace = self.workspace()
+        for traits, label in ((devoted, "专一"), (easy, "容易随波逐流"), (loose, "碧池")):
+            with self.subTest(preset=label):
+                record = heroine_record(heroines={"reimu": {"traits": traits}},
+                                        character_context={"reimu": {"当前性格预设": "专一", "性格类型": "一途专情"}})
+                state = record["state_after"]
+                write_json(self.root / "latest_state.json", {"session_id": "run", "state": state})
+                # The refresh can see the new game before the timeline restore is consumed.
+                workspace.refresh_all()
+                workspace.active_preset_label.set.assert_called_with(f"当前局内预设：{label}")
+                guide = PRESET_OVERRIDES[label]["relationship_guide"]
+                workspace.archetype_entry.insert.assert_called_with(0, PRESET_OVERRIDES[label]["archetype"])
+                workspace.rel_box.insert.assert_called_with("1.0", guide)
+                self.scheduler.control({"record_type": "restore", "key": "", "state": state})
+                _, reply = self.request("custom_status", "reimu")
+                custom = reply["custom"]
+                self.assertEqual((custom["active_preset"], custom["relationship_guide"]), (label, guide))
+                workspace.style_box.insert.assert_called_with("1.0", custom["speech_style"])
+                client = sample_api_client()
+                self.scheduler.capture(record, enabled=True, raw_input="你好", api_client=client)
+                prompt = json.loads(client.reply.call_args.args[1])["character"]
+                for key in ("archetype", "speech_style", "relationship_guide"):
+                    self.assertIn(custom[key], prompt)
+                self.assertNotIn("一途专情", prompt)
+                self.assertNotIn("独占欲与嫉妒心强", prompt)
+
+        _, reply = self.request("custom_save", "reimu", bio="自订生平", speech_style="自订口吻",
+                                prefix="自订前置词", memory_revisions=custom["memory_revisions"])
+        self.assertEqual(reply["custom"]["bio"], "自订生平")
+        self.assertTrue(self.scheduler.persona_store.load()["custom_overrides"]["reimu"])
+        checkpoint = "a" * 64
+        self.scheduler.checkpoint(checkpoint)
+        next_game = heroine_record(heroines={"reimu": {"traits": devoted}})
+        self.scheduler.restore(checkpoint, next_game["state_after"])
+        self.assertEqual(self.scheduler.effective_character("reimu")["speech_style"], "自订口吻")
+        self.assertIn("自订口吻", json.loads(self.scheduler.capture(next_game).payload)["character"])
+        changed, reply = self.request("custom_reset", "reimu")
+        self.assertTrue(changed)
+        self.assertEqual((reply["custom"]["active_preset"], reply["custom"]["prefix"]), ("碧池", ""))
+        self.assertEqual(reply["custom"]["archetype"], PRESET_OVERRIDES["碧池"]["archetype"])
+        self.assertNotIn("reimu", self.scheduler.persona_store.load()["custom_overrides"])
+
+    def test_legacy_manual_persona_survives_preset_until_reset(self):
+        write_json(self.scheduler.persona_store.path, {"characters": {"marisa": {"bio": "旧版手写设定"}}})
+        self.assertEqual(self.scheduler.persona_store.effective_character("marisa", "碧池")["bio"], "旧版手写设定")
+        self.scheduler.persona_store.reset(section="character", actor="marisa")
+        persona = self.scheduler.persona_store.effective_character("marisa", "碧池")
+        self.assertIn("魔法之森", persona["bio"])
+        self.assertNotIn("专一认真", persona["bio"])
+
+    def test_game_and_debugger_share_all_fields_and_keep_other_memory_layers(self):
+        scheduler = self.scheduler
+        scheduler.restore("", {"day": 3})
+        prompts = {key: f"新 {key}" for key in DEFAULT_CONFIG["system_prompts"]}
+        global_fields = {"prefix": "全局前", "suffix": "全局后", "background_api_mode": "template_only",
+                         "auto_retry_on_error": True, "system_prompts": prompts}
+        changed, reply = self.request("custom_save", "global", **global_fields)
+        self.assertTrue(changed)
+        self.assertEqual(reply["custom"], {"actor": "global", **global_fields})
+        self.assertEqual(scheduler.persona_store.load()["system_prompts"], prompts)
+
+        def editor(value):
+            widget = Mock()
+            widget.get.return_value = value
+            return widget
+
+        workspace = self.workspace()
+        workspace.refresh_all()
+        workspace.archetype_entry = editor("新性格")
+        workspace.bio_box = editor("新背景")
+        workspace.style_box = editor("新口吻")
+        workspace.rel_box = editor("新关系")
+        workspace.cap_box = editor("新规则")
+        workspace.character_wrappers = {"prefix": editor("角色前"), "suffix": editor("角色后")}
+        workspace.save_character_form()
+        _, reply = self.request("custom_status", "reimu")
+        reimu = reply["custom"]
+        self.assertEqual([reimu[key] for key in ("prefix", "suffix", "archetype", "bio", "speech_style",
+                                                "relationship_guide", "capabilities")],
+                         ["角色前", "角色后", "新性格", "新背景", "新口吻", "新关系", "新规则"])
+        app = Debugger.__new__(Debugger)
+        app.hook, app.scheduler, app.api, app.debug_workspace = self.hook, scheduler, self.bridge, workspace
+        app.ready, app.offset = True, 0
+        app.records = []
+        app.channel, app.status, app.call_api, app.mod_enabled = (Mock() for _ in range(4))
+        app.channel.process.poll.return_value = None
+        write_json(self.root / "api_settings_request.json", {
+            "id": "900", "operation": "custom_save", "actor": "reimu", "speech_style": "游戏内修改",
+            "memory_revisions": reimu["memory_revisions"],
+        })
+        app.read_session()
+        self.assertEqual(json.loads((self.root / "api_settings_900.json").read_bytes())["message"], "已保存")
+        workspace.style_box.insert.assert_called_with("1.0", "游戏内修改")
+        record = heroine_record()
+        record["state_after"]["day"] = 3
+        prompt = json.loads(scheduler.capture(record).payload)
+        self.assertIn("游戏内修改", prompt["character"])
+        self.assertIn("新 heroine", prompt["system"])
+        self.assertEqual(prompt["pre_input"], "全局前\n\n角色前")
+        self.assertEqual(prompt["post_input"], "角色后\n\n全局后")
+
+        branches = {key: f"新{key}" for key in DEFAULT_CONFIG["characters"]["rival"]["personality_presets"]}
+        rival = scheduler.custom_values("rival")
+        changed, reply = self.request("custom_save", "rival", personality_presets=branches, long_term="约定",
+                                      summaries="第1天：\n旧事", today="新流水", memory_revisions=rival["memory_revisions"])
+        self.assertTrue(changed)
+        self.assertEqual(reply["custom"]["personality_presets"], branches)
+        self.assertEqual(scheduler.memory_tiers("rival"), {"long_term": "约定", "summaries": "第1天：\n旧事",
+                                                           "today": "新流水"})
+        revisions = reply["custom"]["memory_revisions"]
+        scheduler.save_memory_tiers("rival", None, None, "调试器新流水")
+        changed, reply = self.request("custom_save", "rival", long_term="新约定", memory_revisions=revisions)
+        self.assertTrue(changed)
+        self.assertEqual(reply["custom"]["today"], "调试器新流水")
+        changed, reply = self.request("custom_save", "rival", today="过期流水", memory_revisions=revisions)
+        self.assertFalse(changed)
+        self.assertIn("当前记忆已更新", reply["message"])
+
+        self.request("custom_reset", "global")
+        self.assertEqual(scheduler.custom_values("global")["system_prompts"], DEFAULT_CONFIG["system_prompts"])
+        self.assertEqual(scheduler.custom_values("rival")["personality_presets"], branches)
+        self.request("custom_reset", "rival")
+        self.assertEqual(scheduler.custom_values("rival")["personality_presets"],
+                         DEFAULT_CONFIG["characters"]["rival"]["personality_presets"])
+        self.assertEqual(scheduler.memory_tiers("rival")["today"], "调试器新流水")
+
+    def test_cross_day_rejects_day_layers_and_allows_unchanged_long_term_base(self):
+        scheduler = self.scheduler
+        scheduler.restore("", {"day": 1})
+        before = scheduler.custom_values("rival")["memory_revisions"]
+        scheduler.capture(heroine_record())
+        for key in ("today", "summaries"):
+            changed, reply = self.request("custom_save", "rival", memory_revisions=before, **{key: "过期编辑"})
+            self.assertFalse(changed)
+            self.assertIn("当前记忆已更新", reply["message"])
+        changed, reply = self.request("custom_save", "rival", long_term="跨日仍有效", memory_revisions=before)
+        self.assertTrue(changed)
+        self.assertEqual(reply["custom"]["long_term"], "跨日仍有效")
+
+    def test_game_generates_rival_draft_asynchronously(self):
+        self.bridge.update(address="https://example.invalid/v1", model="model")
+        context = {"性格": "强势", "真命": "灵梦"}
+        future = Future()
+        with patch.object(self.bridge.pool, "submit", return_value=future) as submit:
+            self.assertEqual(self.request("custom_generate_rival", "rival", rival_context=context), (False, None))
+            self.assertEqual(submit.call_args.args[0].__name__, "generate_rival_persona")
+            self.assertEqual(submit.call_args.args[1], context)
+        self.assertFalse(self.bridge.poll_game(self.hook, self.scheduler))
+        future.set_result({"bio": "草稿", "speech_style": "语气", "relationship_guide": "指引"})
+        self.assertFalse(self.bridge.poll_game(self.hook, self.scheduler))
+        reply = json.loads((self.root / "api_settings_1.json").read_bytes())
+        self.assertEqual(reply["generated"]["bio"], "草稿")
+        self.assertEqual(self.scheduler.custom_values("rival")["bio"], DEFAULT_CONFIG["characters"]["rival"]["bio"])
+
+
 class GodotHookTests(unittest.TestCase):
     def test_headless_authored_hooks_retry_failures_and_edit_rival_memory(self):
         source = Path(__file__).parent
@@ -340,7 +540,7 @@ class GodotHookTests(unittest.TestCase):
             root = Path(directory)
             (root / "project.godot").write_text('config_version=5\n[application]\nconfig/name="LLM Hook Test"\n',
                                                encoding="utf-8")
-            for name in ("log_view_hook.gd", "api_settings_hook.gd"):
+            for name in ("log_view_hook.gd", "api_settings_hook.gd", "event_observer.gd", "save_hook.gd"):
                 shutil.copyfile(source / "runtime_support" / name, root / name)
             (root / "harness.gd").write_text(GODOT_HOOK_HARNESS, encoding="utf-8")
             result = subprocess.run([str(executable), "--headless", "--path", directory, "--script", "res://harness.gd",
@@ -358,6 +558,7 @@ extends SceneTree
 
 const LogHook = preload("res://log_view_hook.gd")
 const SettingsHook = preload("res://api_settings_hook.gd")
+const Observer = preload("res://event_observer.gd")
 var failed := false
 
 class Status:
@@ -378,6 +579,13 @@ func write(path: String, data: Dictionary) -> void:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	file.store_string(JSON.stringify(data))
 	file.close()
+
+func reply_to(settings, path: String, data: Dictionary) -> Dictionary:
+	var request: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(path))
+	DirAccess.remove_absolute(path)
+	write(path.get_base_dir().path_join("api_settings_%s.json" % request.id), data)
+	settings.poll()
+	return request
 
 func _initialize() -> void:
 	_run.call_deferred()
@@ -459,6 +667,78 @@ func _run() -> void:
 	settings._custom_request("custom_save")
 	request = JSON.parse_string(FileAccess.get_file_as_string(request_path))
 	check(request.long_term == "新约定" and request.memory == "流水" and request.revision == "base", "long-term save")
+	reply_to(settings, request_path, {"message": "已保存"})
+
+	var observer := Observer.new()
+	check(observer._infer_trait_preset({"chastity": "loose", "initiative": "aggressive"}) == "碧池", "loose preset")
+	check(observer._infer_trait_preset({"chastity": "loose", "libido": "high"}).is_empty(), "high alone is default")
+	check(observer._infer_trait_preset({"chastity": "moody", "fickleness": "easy", "loneliness": "needy"}) == "容易随波逐流",
+		"easy preset")
+	check(observer._infer_trait_preset({"chastity": "cautious", "fickleness": "devoted", "jealousy": "possessive"}) == "专一",
+		"devoted preset")
+	observer.free()
+
+	var tabs: TabContainer = settings._custom_tabs
+	check(tabs.get_tab_count() == 6 and page.has_node("LLMSaveCustom") and page.has_node("LLMCustomPages"), "custom nodes")
+	for index in range(tabs.get_tab_count()):
+		check(tabs.get_tab_control(index) is ScrollContainer, "scrollable tab")
+	var rival := {"actor": "rival", "active_preset": "默认", "prefix": "前", "suffix": "后", "revision": "new",
+		"memory_revisions": {"long_term": "lt", "summaries": "sum", "today": "day"},
+		"memory": "兼容合并文本", "long_term": "新约定", "summaries": "第1天：\n旧事", "today": "今日记录",
+		"archetype": "定位", "bio": "背景", "speech_style": "语气", "relationship_guide": "指引", "capabilities": "能力",
+		"personality_presets": {"旁观": "旁观分支", "病弱": "病弱分支", "温柔": "温柔分支", "强势": "强势分支"}}
+	settings._custom_request("custom_status")
+	reply_to(settings, request_path, {"custom": rival})
+	check(form.active_preset.text == "当前局内预设：默认" and form.archetype.text == "定位", "rival persona readback")
+	check(form.bio.text == "背景" and form.speech_style.text == "语气" and form.relationship_guide.text == "指引"
+		and form.capabilities.text == "能力", "all persona fields")
+	check(form.summaries.text == "第1天：\n旧事" and form.today.text == "今日记录" and form.memory == form.today, "three memory editors")
+	for key in rival.personality_presets:
+		check(form.personality_presets[key].text == rival.personality_presets[key], "rival branch readback")
+	settings._custom_request("custom_generate_rival")
+	request = reply_to(settings, request_path, {"generated": {"bio": "生成背景", "speech_style": "生成口吻",
+		"relationship_guide": "生成指引"}})
+	check(request.operation == "custom_generate_rival" and form.bio.text == "生成背景", "generation fills draft")
+	form.personality_presets["旁观"].text = "改写旁观"
+	form.today.text = "改写流水"
+	settings._custom_request("custom_save")
+	request = reply_to(settings, request_path, {"message": "已保存"})
+	check(request.bio == "生成背景" and request.speech_style == "生成口吻" and request.relationship_guide == "生成指引"
+		and request.personality_presets == {"旁观": "改写旁观"} and request.today == "改写流水"
+		and request.memory_revisions.today == "day" and not request.has("summaries"), "rival draft and changed memory tiers")
+	settings._custom_request("custom_reset")
+	request = reply_to(settings, request_path, {"custom": rival})
+	check(request.operation == "custom_reset" and form.bio.text == "背景", "rival reset readback")
+
+	tabs.current_tab = 0
+	var global_form: Dictionary = settings._forms.global
+	var prompts := {"heroine": "女主", "rival": "对手", "background": "后台", "daily_summary": "摘要", "long_term_merge": "合并"}
+	reply_to(settings, request_path, {"custom": {"actor": "global", "prefix": "全局前", "suffix": "全局后",
+		"background_api_mode": "template_only", "auto_retry_on_error": true, "system_prompts": prompts}})
+	check(global_form.background_api_mode.selected == 2 and global_form.auto_retry_on_error.button_pressed, "global policy readback")
+	for key in prompts:
+		check(global_form.system_prompts[key].text == prompts[key], "system prompt readback")
+		global_form.system_prompts[key].text += "新"
+	global_form.background_api_mode.select(1)
+	global_form.auto_retry_on_error.button_pressed = false
+	settings._custom_request("custom_save")
+	request = reply_to(settings, request_path, {"message": "已保存"})
+	check(request.background_api_mode == "all" and not request.auto_retry_on_error and request.system_prompts.size() == 5,
+		"global policy and prompts saved")
+
+	tabs.current_tab = 3
+	var reimu := rival.duplicate()
+	reimu.erase("personality_presets")
+	reimu.merge({"actor": "reimu", "active_preset": "专一", "archetype": "一途专情", "relationship_guide": "一途专情"}, true)
+	reply_to(settings, request_path, {"custom": reimu})
+	var reimu_form: Dictionary = settings._forms.reimu
+	reimu_form.prefix.text = "编辑中的前缀"
+	settings._next_custom_refresh = 0
+	settings.poll()
+	reimu.merge({"active_preset": "碧池", "archetype": "碧池", "relationship_guide": "开放大胆"}, true)
+	reply_to(settings, request_path, {"custom": reimu})
+	check(reimu_form.active_preset.text == "当前局内预设：碧池" and reimu_form.archetype.text == "碧池"
+		and reimu_form.relationship_guide.text == "开放大胆" and reimu_form.prefix.text == "编辑中的前缀", "visible page hot refresh")
 	if not failed:
 		print("LLM_HOOK_TEST_PASSED")
 	quit(1 if failed else 0)

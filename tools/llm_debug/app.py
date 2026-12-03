@@ -288,6 +288,8 @@ class Debugger:
         if not self.ready and (self.hook.directory / "observer_ready.json").exists():
             self.ready = True
             show_json(self.stats_box, {"current": numeric_stats(self.hook.status()["baseline"]) or {}})
+            if getattr(self, "debug_workspace", None):
+                self.debug_workspace.refresh_all()
         records, self.offset = self.hook.read_timeline(self.offset)
         records = [*self._deferred, *records]
         self._deferred = ()
@@ -337,7 +339,8 @@ class Debugger:
                         self.history.delete(0, "end")
                         self.select_event()
                         show_json(self.stats_box, {"current": numeric_stats(record["state"]) or {}})
-                        self.debug_workspace.refresh_all()
+                        if getattr(self, "debug_workspace", None):
+                            self.debug_workspace.refresh_all(sync_presets=False)
                         follow = True
                     continue
                 requested = record.get("replace_requested", False)
@@ -374,8 +377,9 @@ class Debugger:
                 self.history.selection_set("end")
                 self.history.see("end")
                 self.select_event()
-        if self.api and self._api_turn is None:
-            self.api.poll_game(self.hook, self.scheduler)
+        if self.api and self._api_turn is None and self.api.poll_game(self.hook, self.scheduler):
+            if getattr(self, "debug_workspace", None):
+                self.debug_workspace.refresh_clean()
         code = self.channel.process.poll()
         if (code is None and call_api and self._api_turn is None
                 and self._daily_work is None and self.scheduler.summary_due()):

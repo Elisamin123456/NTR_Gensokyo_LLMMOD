@@ -1,4 +1,5 @@
 """Run a captured event through the prompt files owned by one Mod save."""
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import os
@@ -14,7 +15,8 @@ from .custom_prompt import EMPTY as EMPTY_CUSTOM, CustomPrompt
 from .event_hook import EventHookReader, split_event
 from .json_protocol import parse_json
 from .model_prompt import build_model_prompt
-from .persona_store import ACTOR_LABELS, ALL_ACTORS, PersonaStore
+from .persona_store import (ACTOR_LABELS, ALL_ACTORS, DEFAULT_CONFIG, PERSONA_FIELDS, PersonaStore,
+                            infer_trait_preset)
 from .prompt_debug import load_character_catalog
 from .prompt_interpreter import interpret_hook, interpret_response, sample_response
 from .prompt_scheduler import MODULE_ORDER, compact_json, hook_blocks
@@ -26,6 +28,7 @@ DEFAULT_SAVE_ID = "debug"
 HOOK_BLOCKS = ("event", "state", "output_format")
 SESSION_BLOCKS = (*HOOK_BLOCKS, "memory", "input")
 CHECKPOINT_LOCK = Lock()
+MEMORY_TIERS = ("long_term", "summaries", "today")
 
 
 def save_directory(root, save_id):
@@ -46,6 +49,15 @@ def _replace_text(path, text):
 
 def _read(path):
     return parse_json(path.read_text(encoding="utf-8-sig"))
+
+
+def _update_strings(target, fields):
+    if not isinstance(fields, dict):
+        raise ValueError("配置字段必须按名称提供")
+    for key in target.keys() & fields.keys():
+        if not isinstance(fields[key], str):
+            raise ValueError(f"{key} 必须是文本")
+        target[key] = fields[key]
 
 
 def _seal_checkpoint(path, data):
@@ -122,9 +134,11 @@ class SavePromptScheduler:
         self.persona_store = PersonaStore(self.directory / "debug_config.json")
         self.pending_background = []
         self._background_lock = Lock()
+        self.active_presets: dict[str, str] = {}
         self.start_session()
 
     def start_session(self):
+        self._hook = None
         root = self.directory / "sessions"
         root.mkdir(parents=True, exist_ok=True)
         self.session_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
@@ -137,7 +151,31 @@ class SavePromptScheduler:
         self.restore("", {})
 
     def bind(self, hook):
+        self._hook = hook
         _replace_text(self.session_dir / "bridge.json", compact_json({"events_dir": str(hook.directory.resolve())}))
+        self.sync_active_presets()
+
+    def _update_active_presets(self, state):
+        heroines = state.get("heroines", {})
+        self.active_presets = {actor: infer_trait_preset(hero.get("traits")) for actor, hero in heroines.items()
+                               if actor in ALL_ACTORS and actor != "rival"}
+
+    def sync_active_presets(self, hook=None):
+        hook = self._hook if hook is None else hook
+        if hook is None:
+            return
+        try:
+            state = hook.state()["state"]
+        except (OSError, ValueError, KeyError):
+            return
+        if isinstance(state, dict):
+            self._update_active_presets(state)
+
+    def active_preset(self, actor) -> str:
+        return self.active_presets.get(actor) or "默认"
+
+    def effective_character(self, actor) -> dict:
+        return self.persona_store.effective_character(actor, self.active_preset(actor))
 
     def read_blocks(self):
         return {name: _read(self.blocks_dir / f"{name}.json") for name in MODULE_ORDER}
@@ -232,6 +270,7 @@ class SavePromptScheduler:
         with self._background_lock:
             self.memory_epoch += 1
             self.pending_background.clear()
+            self._update_active_presets(state)
         self.pending = {}
         self.history = []
         self.day = int(state.get("day", 1))
@@ -310,28 +349,94 @@ class SavePromptScheduler:
         if actor != "global" and actor not in ALL_ACTORS:
             raise ValueError("未知的自定义配置页面")
         values = {"actor": actor, **self.custom_prompt.sections().get(actor, EMPTY_CUSTOM)}
-        if actor in ALL_ACTORS:
-            name = self._character_names()[actor]
+        if actor == "global":
+            config = self.persona_store.load()
+            return {**values, **{key: config[key] for key in
+                                ("background_api_mode", "auto_retry_on_error", "system_prompts")}}
+        persona = self.effective_character(actor)
+        values.update({key: persona[key] for key in PERSONA_FIELDS})
+        if actor == "rival":
+            values["personality_presets"] = persona["personality_presets"]
+        values["active_preset"] = self.active_preset(actor)
+        name = self._character_names()[actor]
+        with self.character_memory._lock:
+            day = self.day
             journal = self.character_memory.get(actor)
-            values["long_term"] = journal["long_term"]
-            values["memory"] = format_journal({**journal, "long_term": ""}, name, day=self.day)
-            revision = [self.session_dir.name, self.memory_epoch, self.day, values["memory"], values["long_term"]]
-            values["revision"] = hashlib.sha256(compact_json(revision).encode("utf-8")).hexdigest()
+            values.update(self.character_memory.get_tiers(actor, name, day))
+            values["memory"] = format_journal({**journal, "long_term": ""}, name, day=day)
+            scope = [self.session_dir.name, self.memory_epoch]
+
+        def revision(*parts):
+            return hashlib.sha256(compact_json([*scope, *parts]).encode("utf-8")).hexdigest()
+
+        values["revision"] = revision(day, values["memory"], values["long_term"])
+        values["memory_revisions"] = {key: revision(values[key]) if key == "long_term" else revision(day, values[key])
+                                      for key in MEMORY_TIERS}
         return values
 
     def save_custom(self, request):
-        with self._background_lock:
+        with self._background_lock, self.character_memory._lock:
             actor = request["actor"]
             current = self.custom_values(actor)
-            if actor in ALL_ACTORS:
-                if request.get("revision") != current["revision"]:
-                    raise ValueError("当前记忆已更新，重新打开此页后再保存。")
-                memory = request.get("memory", current["memory"])
-                if memory != current["memory"]:
-                    self.character_memory.edit(actor, self._character_names()[actor], self.day, memory)
-                if "long_term" in request and request["long_term"] != current["long_term"]:
-                    self.character_memory.set_long_term(actor, request["long_term"])
-            self.custom_prompt.set(actor, request["prefix"], request["suffix"])
+            before = self.persona_store.load()
+            config = deepcopy(before)
+            prefix, suffix = (request.get(key, current[key]) for key in ("prefix", "suffix"))
+            if not isinstance(prefix, str) or not isinstance(suffix, str):
+                raise ValueError("前后置词必须是文本")
+            if actor == "global":
+                for key in ("background_api_mode", "auto_retry_on_error"):
+                    if key in request:
+                        config[key] = request[key]
+                _update_strings(config["system_prompts"], request.get("system_prompts", {}))
+            else:
+                # Start with the displayed persona when the first custom edit locks it.
+                persona = dict(self.effective_character(actor))
+                _update_strings(persona, {key: request[key] for key in PERSONA_FIELDS if key in request})
+                if actor == "rival":
+                    persona["personality_presets"] = dict(persona["personality_presets"])
+                    _update_strings(persona["personality_presets"], request.get("personality_presets", {}))
+                if any(persona[key] != current[key] for key in persona.keys() & current.keys()):
+                    config["characters"][actor] = persona
+                    config["custom_overrides"][actor] = True
+                self._save_custom_memory(actor, request, current)
+            if (prefix, suffix) != (current["prefix"], current["suffix"]):
+                self.custom_prompt.set(actor, prefix, suffix)
+            if config != before:
+                self.persona_store.save(config)
+            return self.custom_values(actor)
+
+    def _save_custom_memory(self, actor, request, current):
+        tiers = {key: request[key] for key in MEMORY_TIERS if key in request and request[key] != current[key]}
+        legacy = request.get("memory", current["memory"])
+        edit_legacy = legacy != current["memory"] and not ("summaries" in tiers or "today" in tiers)
+        if not isinstance(legacy, str) or any(not isinstance(value, str) for value in tiers.values()):
+            raise ValueError("记忆字段必须是文本")
+        revisions = request.get("memory_revisions")
+        if isinstance(revisions, dict) and not edit_legacy:
+            valid = all(revisions.get(key) == current["memory_revisions"][key] for key in tiers)
+        elif "revision" not in request and not (tiers or edit_legacy):
+            valid = True
+        else:
+            valid = request.get("revision") == current["revision"]
+        if not valid:
+            raise ValueError("当前记忆已更新，重新打开此页后再保存。")
+        if edit_legacy:
+            self.character_memory.edit(actor, self._character_names()[actor], self.day, legacy)
+        if tiers:
+            self.save_memory_tiers(actor, *(tiers.get(key) for key in MEMORY_TIERS))
+
+    def reset_custom(self, request):
+        with self._background_lock:
+            actor = request["actor"]
+            self.custom_values(actor)
+            if actor == "global":
+                config = self.persona_store.load()
+                for key in ("background_api_mode", "auto_retry_on_error", "system_prompts"):
+                    config[key] = DEFAULT_CONFIG[key]
+                self.persona_store.save(config)
+            else:
+                self.persona_store.reset(section="character", actor=actor)
+            self.custom_prompt.set(actor, "", "")
             return self.custom_values(actor)
 
     def memory_tiers(self, actor) -> dict:
@@ -347,7 +452,10 @@ class SavePromptScheduler:
 
     def capture(self, record, *, enabled=False, raw_input="", api_client=None):
         parts = split_event(record)
-        self.day = int(record["state_after"].get("day", self.day))
+        with self._background_lock:
+            self._update_active_presets(record["state_after"])
+            presets = self.active_presets
+            self.day = int(record["state_after"].get("day", self.day))
         self.closed_through = max(self.closed_through, self.completed_days(record))
         active = enabled and bool(raw_input.strip())
         event = interpret_hook(parts, self.catalog, replace_log=active)
@@ -366,7 +474,8 @@ class SavePromptScheduler:
             with self._background_lock:
                 self.pending_background.extend(
                     {**activity, "epoch": self.memory_epoch, "source": f"{event_id}:background-api:{index}",
-                     "names": event.names, "character_context": record.get("character_context", {})}
+                     "names": event.names, "character_context": record.get("character_context", {}),
+                     "active_presets": presets}
                     for index, activity in enumerate(activities) if mode == "all" or activity["important"]
                 )
         profiles = role_blocks(event, record, self.persona_store)
@@ -402,11 +511,14 @@ class SavePromptScheduler:
                     snapshot = activity.get("character_context", {})
                     context = {}
                     for actor in activity["actors"]:
-                        persona = dict(config["characters"][actor])
-                        native = snapshot.get(actor, {})
+                        preset = activity.get("active_presets", self.active_presets).get(actor, "")
+                        persona = self.persona_store.effective_character(actor, preset)
+                        native = dict(snapshot.get(actor, {}))
                         if actor == "rival":
                             presets = persona.pop("personality_presets", {})
                             persona["personality_guide"] = presets.get(native.get("性格"), "")
+                        elif preset:
+                            native.pop("性格类型", None)
                         context[actor] = {"name": names[actor], "persona": persona, "state": native,
                                           "long_term": self.character_memory.get_long_term(actor)}
                 where = activity["time"] + activity["place"]

@@ -9,6 +9,9 @@ from tkinter import ttk
 from .api_client import API_PATH, APIClient, APISettings
 
 
+CUSTOM_OPERATIONS = ("custom_status", "custom_save", "custom_reset", "custom_generate_rival")
+
+
 class SettingsBridge:
     def __init__(self, path=API_PATH):
         self.path = path
@@ -47,44 +50,70 @@ class SettingsBridge:
             return f"已连接，获取到 {len(result.models)} 个模型。", result
         return result, None
 
+    def generate_rival(self, context):
+        settings = self.settings()
+        if not settings.address.strip() or not settings.model.strip():
+            raise ValueError("请先在「API 设置」中连接并选择模型。")
+        return self.pool.submit(APIClient(settings).generate_rival_persona, context)
+
     def poll_game(self, hook, scheduler=None):
         if self.game_request:
             directory, token, operation, future = self.game_request
             if not future.done():
-                return
+                return False
             self.game_request = None
             try:
-                message, settings = self.finish(operation, future)
+                if operation == "custom_generate_rival":
+                    generated = future.result()
+                    if directory == hook.directory:
+                        hook._write_json(f"api_settings_{token}.json", {
+                            "message": "AI 已生成人设。请检查内容后保存。",
+                            "generated": generated,
+                        })
+                else:
+                    message, settings = self.finish(operation, future)
+                    if directory == hook.directory:
+                        self._respond(hook, token, message, settings)
             except (OSError, ValueError) as exc:
-                message, settings = str(exc), None
-            if directory == hook.directory:
-                self._respond(hook, token, message, settings)
+                if directory == hook.directory:
+                    self._respond(hook, token, str(exc), None)
         path = hook.directory / "api_settings_request.json"
         if not path.is_file():
-            return
+            return False
         request = json.loads(path.read_text(encoding="utf-8"))
         token, operation = request.get("id", ""), request.get("operation", "")
-        if operation in ("custom_status", "custom_save") and scheduler is None:
-            return
+        if operation in CUSTOM_OPERATIONS and scheduler is None:
+            return False
         path.unlink()
         if not isinstance(token, str) or not re.fullmatch(r"\d{1,24}", token):
-            return
+            return False
         try:
-            if operation in ("custom_status", "custom_save"):
-                custom = (scheduler.save_custom(request) if operation == "custom_save"
-                          else scheduler.custom_values(request["actor"]))
-                hook._write_json(f"api_settings_{token}.json",
-                                 {"message": "已保存" if operation == "custom_save" else "", "custom": custom})
-                return
+            if operation in CUSTOM_OPERATIONS:
+                if operation == "custom_generate_rival":
+                    if request["actor"] != "rival":
+                        raise ValueError("仅对手页可生成对手人设")
+                    context = request.get("rival_context") or {"性格": "温柔", "强度": "强", "真命": "未定", "目标": "未定"}
+                    self.game_request = (hook.directory, token, operation, self.generate_rival(context))
+                    return False
+                scheduler.sync_active_presets(hook)
+                if operation == "custom_save":
+                    message, custom = "已保存", scheduler.save_custom(request)
+                elif operation == "custom_reset":
+                    message, custom = "已恢复默认", scheduler.reset_custom(request)
+                else:
+                    message, custom = "", scheduler.custom_values(request["actor"])
+                hook._write_json(f"api_settings_{token}.json", {"message": message, "custom": custom})
+                return operation != "custom_status"
             if operation in ("connect", "test"):
                 self.game_request = (hook.directory, token, operation, self.remote(operation, request))
-                return
+                return False
             settings = self.settings()
             if operation == "select" and request.get("model") in settings.models:
                 settings = self.update(model=request["model"])
             self._respond(hook, token, "", settings)
         except (OSError, ValueError, KeyError) as exc:
             self._respond(hook, token, str(exc), None)
+        return False
 
     @staticmethod
     def _respond(hook, token, message, settings):

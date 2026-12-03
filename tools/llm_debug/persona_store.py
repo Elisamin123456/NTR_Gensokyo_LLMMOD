@@ -15,9 +15,66 @@ ACTOR_LABELS = {
     "rival": "对手",
 }
 BACKGROUND_API_MODES = ("important_only", "all", "template_only")
+PERSONA_FIELDS = ("archetype", "bio", "speech_style", "relationship_guide", "capabilities")
+
+PRESET_OVERRIDES = {
+    "碧池": {
+        "archetype": "碧池（开放・肉食・绝伦・不嫉妒）",
+        "speech_style_note": "语气坦率大胆，常以调侃或直球邀请表达亲近，对多角关系也能轻松谈笑。",
+        "relationship_guide": (
+            "【陌生/普通】见面就敢开暧昧玩笑、主动挑逗，乐于接受合意的亲密互动。\n"
+            "【朋友】很愿意亲近，会直截了当地邀请对方独处，享受彼此的回应。\n"
+            "【恋人/动心】仍然开放、贪欢，主动表达欲望，绝不因恋人与别人亲近而吃醋或束缚对方。"
+        ),
+    },
+    "容易随波逐流": {
+        "archetype": "容易随波逐流（易动心・怕寂寞・敏感主动）",
+        "speech_style_note": "容易被体贴的话打动，寂寞时会主动寻求陪伴，受到冷落时语气容易动摇。",
+        "relationship_guide": (
+            "【陌生/普通】对善意和关照反应敏锐，寂寞时容易顺着友好的邀请拉近距离。\n"
+            "【朋友】喜欢陪伴，会主动亲近体贴的人，心情和当下气氛很容易左右决定。\n"
+            "【恋人/动心】依恋关心自己的人，被冷落时容易在原有感情与新出现的好感间摇摆。"
+        ),
+    },
+    "专一": {
+        "archetype": "专一（一途・重贞操・强嫉妒・耐寂寞）",
+        "speech_style_note": "对亲密话题有清楚的界线，认定一个人后语气会更柔和，也会流露对关系的在意和醋意。",
+        "relationship_guide": (
+            "【陌生/普通】保持明确的亲密界线，婉拒暧昧试探。\n"
+            "【朋友】珍惜友谊，逐步建立信任，亲密行为只留给认定的恋人。\n"
+            "【恋人/动心】对认定的人一心一意，独处也能安然度过，看到恋人与别人过于亲近时容易吃醋。"
+        ),
+    },
+}
+
+# Keep the native manner of speaking and biography apart from default romantic behavior.
+SPEECH_CORE = {
+    "reimu": (
+        "口吻直白干脆、略带慵懒和不耐烦，常用短句和停顿（如「……什么啊」「真是麻烦」「随你便吧」）。"
+        "称呼玩家直呼其名，称呼对手为「那家伙」。"
+    ),
+    "marisa": (
+        "口吻爽朗轻快、带点男孩子气的洒脱与玩笑感（如「喂」「嘿嘿」「那可不行啊」「真有你的」）。"
+        "称呼玩家直呼其名，称呼对手为「那家伙」。"
+    ),
+    "sanae": (
+        "口吻礼貌软糯、带着女高中生式的朝气与敬语（如「那个……」「诶嘿嘿」「真是太好了呢」）。"
+        "对玩家和对手都习惯加「先生」称呼。"
+    ),
+    "sakuya": (
+        "口吻优雅克制、全程使用得体的敬语（如「失礼了」「请容我拒绝」「如果您不介意的话」），不怒自威。"
+        "对玩家和对手都以「先生」相称。"
+    ),
+}
+NATIVE_BIO_TRAITS = {
+    "marisa": "，外表爱玩但对待感情其实意外专一认真",
+    "sanae": "且边界感较弱，非常怕寂寞、情绪起伏明显，容易对温柔体贴的人动心摇摆",
+    "sakuya": "、忠义自律，对外界男女之事其实颇为生涩（箱入り），贞操观严谨",
+}
 
 DEFAULT_CONFIG = {
     "version": 1,
+    "custom_overrides": {},
     "background_api_mode": "important_only",
     "auto_retry_on_error": False,
     "system_prompts": {
@@ -63,8 +120,7 @@ DEFAULT_CONFIG = {
                 "与魔理沙是多年死党，与早苗是同行兼前竞争对手，与咲夜是经常打交道的熟人。"
             ),
             "speech_style": (
-                "口吻直白干脆、略带慵懒和不耐烦，常用短句和停顿（如「……什么啊」「真是麻烦」「随你便吧」）。"
-                "称呼玩家直呼其名，称呼对手为「那家伙」。拒绝时会冷淡呛人，动心后嘴硬心软、别扭傲娇。"
+                SPEECH_CORE["reimu"] + "拒绝时会冷淡呛人，动心后嘴硬心软、别扭傲娇。"
             ),
             "relationship_guide": (
                 "【陌生/普通】冷淡敷衍、保持距离，嫌麻烦不想深交；\n"
@@ -79,12 +135,11 @@ DEFAULT_CONFIG = {
             "bio": (
                 "居住在魔法之森的普通魔法使，金发、充满活力，平时爱收集各种奇奇怪怪的东西、顺手牵羊且从不整理。"
                 "失去魔法后虽然有些不甘，但很快就能乐天地适应宅邸生活，常在仓库整理杂物。"
-                "性格大大咧咧、自来熟、直率没城府、喜欢戏弄人，外表爱玩但对待感情其实意外专一认真。"
+                f"性格大大咧咧、自来熟、直率没城府、喜欢戏弄人{NATIVE_BIO_TRAITS['marisa']}。"
                 "与灵梦是老搭档，与早苗是熟人，与咲夜是“偷书与抓贼”的微妙冤家。"
             ),
             "speech_style": (
-                "口吻爽朗轻快、带点男孩子气的洒脱与玩笑感（如「喂」「嘿嘿」「那可不行啊」「真有你的」）。"
-                "称呼玩家直呼其名，称呼对手为「那家伙」。开心时直率大笑，害羞或吃醋时会挠头嘴硬、反过来打趣掩饰。"
+                SPEECH_CORE["marisa"] + "开心时直率大笑，害羞或吃醋时会挠头嘴硬、反过来打趣掩饰。"
             ),
             "relationship_guide": (
                 "【陌生/普通】自来熟、爱搭讪开玩笑，很容易打成一片；\n"
@@ -99,12 +154,11 @@ DEFAULT_CONFIG = {
             "bio": (
                 "守矢神社的风祝与现人神，原本生活在外界长野县，因此熟悉手机、网络等现代常识。"
                 "虽已身处幻想乡多年，仍保持着女高中生般的元气、温柔与认真。勤劳麻利，常在檐廊打扫。"
-                "性格随和体贴、天然呆、容易犯傻且边界感较弱，非常怕寂寞、情绪起伏明显，容易对温柔体贴的人动心摇摆。"
+                f"性格随和体贴、天然呆、容易犯傻{NATIVE_BIO_TRAITS['sanae']}。"
                 "憧憬灵梦，与魔理沙是老熟人，与咲夜仅在宴会上见过几面。"
             ),
             "speech_style": (
-                "口吻礼貌软糯、带着女高中生式的朝气与敬语（如「那个……」「诶嘿嘿」「真是太好了呢」）。"
-                "对玩家和对手都习惯加「先生」称呼。被夸奖会立刻脸红开心，寂寞或动摇时语气会变得柔软依赖、不知所措。"
+                SPEECH_CORE["sanae"] + "被夸奖会立刻脸红开心，寂寞或动摇时语气会变得柔软依赖、不知所措。"
             ),
             "relationship_guide": (
                 "【陌生/普通】热情有礼、乐于助人，聊起外界话题会两眼放光；\n"
@@ -119,12 +173,11 @@ DEFAULT_CONFIG = {
             "bio": (
                 "红魔馆的女仆长，曾侍奉吸血鬼大小姐蕾米莉亚并拥有暂停时间的能力。"
                 "在宅邸中失去能力后仍保持着一丝不苟的职业素养，包揽了厨房炊事与日常秩序。"
-                "性格冷静严肃、果断克制、忠义自律，对外界男女之事其实颇为生涩（箱入り），贞操观严谨。"
+                f"性格冷静严肃、果断克制{NATIVE_BIO_TRAITS['sakuya']}。"
                 "与灵梦常因事务往来，对偷书惯犯魔理沙盯得很紧，与早苗只是点头之交。"
             ),
             "speech_style": (
-                "口吻优雅克制、全程使用得体的敬语（如「失礼了」「请容我拒绝」「如果您不介意的话」），不怒自威。"
-                "对玩家和对手都以「先生」相称。生气时声音反而更冷、更礼貌；动心后会在克制的措辞下流露隐忍的顺从、羞赧与醋意。"
+                SPEECH_CORE["sakuya"] + "生气时声音反而更冷、更礼貌；动心后会在克制的措辞下流露隐忍的顺从、羞赧与醋意。"
             ),
             "relationship_guide": (
                 "【陌生/普通】礼貌周全但保持清晰的礼节距离，公事公办；\n"
@@ -175,6 +228,33 @@ DEFAULT_CONFIG = {
 }
 
 
+def infer_trait_preset(traits):
+    if not isinstance(traits, dict):
+        return ""
+    chastity, fickleness = traits.get("chastity"), traits.get("fickleness")
+    if chastity == "loose" and (traits.get("initiative") == "aggressive" or
+                               traits.get("libido") == "insatiable" or traits.get("jealousy") == "indifferent"):
+        return "碧池"
+    if (fickleness in ("easy", "fickle") and traits.get("loneliness") in ("lonely", "needy") and
+            chastity in ("moody", "loose")):
+        return "容易随波逐流"
+    if (fickleness == "devoted" and chastity in ("lover_only", "cautious") and
+            traits.get("jealousy") in ("jealous", "possessive")):
+        return "专一"
+    return ""
+
+
+def effective_character(config, actor, preset=""):
+    persona = dict(config["characters"].get(actor, {}))
+    if actor in SPEECH_CORE and preset in PRESET_OVERRIDES and not config["custom_overrides"].get(actor):
+        override = PRESET_OVERRIDES[preset]
+        persona.update(archetype=override["archetype"], relationship_guide=override["relationship_guide"],
+                       speech_style=SPEECH_CORE[actor] + override["speech_style_note"])
+        if actor in NATIVE_BIO_TRAITS:
+            persona["bio"] = persona["bio"].replace(NATIVE_BIO_TRAITS[actor], "")
+    return persona
+
+
 def _merge_dict(base, override):
     result = deepcopy(base)
     if not isinstance(override, dict):
@@ -185,6 +265,22 @@ def _merge_dict(base, override):
         else:
             result[key] = deepcopy(value)
     return result
+
+
+def _configured(raw):
+    config = _merge_dict(DEFAULT_CONFIG, raw)
+    if config["background_api_mode"] not in BACKGROUND_API_MODES:
+        config["background_api_mode"] = DEFAULT_CONFIG["background_api_mode"]
+    config["auto_retry_on_error"] = bool(config["auto_retry_on_error"])
+    markers = config["custom_overrides"]
+    if not isinstance(markers, dict):
+        markers = config["custom_overrides"] = {}
+    # Older files recorded manual edits in the character itself; only preset-driven fields lock preset sync.
+    for actor, default in DEFAULT_CONFIG["characters"].items():
+        persona = config["characters"][actor]
+        if actor not in markers and any(persona[key] != default[key] for key in ("archetype", "speech_style", "relationship_guide")):
+            markers[actor] = True
+    return config
 
 
 class PersonaStore:
@@ -200,17 +296,10 @@ class PersonaStore:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return deepcopy(DEFAULT_CONFIG)
-        config = _merge_dict(DEFAULT_CONFIG, raw)
-        if config.get("background_api_mode") not in BACKGROUND_API_MODES:
-            config["background_api_mode"] = DEFAULT_CONFIG["background_api_mode"]
-        config["auto_retry_on_error"] = bool(config.get("auto_retry_on_error", True))
-        return config
+        return _configured(raw)
 
     def save(self, config):
-        merged = _merge_dict(DEFAULT_CONFIG, config)
-        if merged.get("background_api_mode") not in BACKGROUND_API_MODES:
-            merged["background_api_mode"] = DEFAULT_CONFIG["background_api_mode"]
-        merged["auto_retry_on_error"] = bool(merged.get("auto_retry_on_error", True))
+        merged = _configured(config)
         write_json(self.path, merged)
         return merged
 
@@ -222,10 +311,14 @@ class PersonaStore:
             current["system_prompts"] = deepcopy(DEFAULT_CONFIG["system_prompts"])
         elif section == "character" and actor in DEFAULT_CONFIG["characters"]:
             current["characters"][actor] = deepcopy(DEFAULT_CONFIG["characters"][actor])
+            current["custom_overrides"].pop(actor, None)
         return self.save(current)
 
     def character(self, actor):
         return self.load()["characters"].get(actor, {})
+
+    def effective_character(self, actor, preset="") -> dict:
+        return effective_character(self.load(), actor, preset)
 
     def system_prompt(self, key):
         return self.load()["system_prompts"].get(key, "")

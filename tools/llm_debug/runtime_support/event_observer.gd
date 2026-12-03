@@ -58,7 +58,7 @@ func _ready() -> void:
 	_apply_debug_hypno()
 	_view = LogViewHook.new(_gs, _directory)
 	_saves = SaveHook.new(_gs, _hint_loaded_slot, _capture_native_save)
-	_api_settings = APISettingsHook.new(_directory)
+	_api_settings = APISettingsHook.new(_directory, func(): return _describe_characters().get("rival", {}))
 	_state_object = _gs.get("state")
 	process_priority = 100
 	RenderingServer.frame_pre_draw.connect(_paint_log)
@@ -446,9 +446,9 @@ func _infer_trait_preset(h_traits: Dictionary) -> String:
 	var jealousy := str(h_traits.get("jealousy", ""))
 	var libido := str(h_traits.get("libido", ""))
 	var loneliness := str(h_traits.get("loneliness", ""))
-	if chastity in ["any", "loose", "open"] and (initiative in ["carnivore", "aggressive"] or libido in ["insatiable", "high"] or jealousy in ["indifferent", "none"]):
+	if chastity == "loose" and (initiative == "aggressive" or libido == "insatiable" or jealousy == "indifferent"):
 		return "碧池"
-	if fickle in ["fickle", "flighty"] and loneliness in ["lonely", "needy"] and chastity in ["moody", "any", "loose"]:
+	if fickle in ["easy", "fickle"] and loneliness in ["lonely", "needy"] and chastity in ["moody", "loose"]:
 		return "容易随波逐流"
 	if fickle == "devoted" and chastity in ["lover_only", "cautious"] and jealousy in ["jealous", "possessive"]:
 		return "专一"
@@ -511,15 +511,15 @@ func _flush(save_slot: String = "") -> void:
 				candidates = candidates.filter(func(item): return item.slot == record.slot_hint)
 			record["key"] = candidates[0].key if candidates.size() == 1 else ""
 			record.erase("candidates")
-	_append_control(_records)
 	var latest: Dictionary = _records[-1]
-	_records = []
 	if latest.has("event_id"):
 		_write_json("latest_event.json", latest)
 		_write_json("latest_state.json", {"session_id": _session_id, "event_id": latest.event_id, "state": latest.state_after})
 	else:
 		_write_json("latest_event.json", {})
 		_write_json("latest_state.json", {"session_id": _session_id, "state": latest.state})
+	_append_control(_records)
+	_records = []
 	_append_control(_saves.poll(true, save_slot))
 
 func _write_json(name: String, value: Dictionary) -> void:
