@@ -69,12 +69,9 @@ internal static class Program
             using (var reader = new StreamReader(archive.GetEntry("release.json").Open(), Encoding.UTF8))
                 package = new JavaScriptSerializer().Deserialize<Package>(reader.ReadToEnd());
 
-            string original = Directory.GetFiles(ExecutableFolder, "*.exe")
-                .OrderBy(path => !String.Equals(Path.GetFileName(path), package.original_name, StringComparison.OrdinalIgnoreCase))
-                .FirstOrDefault(path => new FileInfo(path).Length == package.original_size &&
-                    Hash(path) == package.original_sha256);
+            string original = FindOriginalExecutable(package);
             if (original == null)
-                throw new InvalidOperationException("请把安装器放到受支持的原作 EXE 所在目录。此安装包对应 " + package.original_name + "。");
+                throw new InvalidOperationException("请把安装器放到原作游戏 EXE 所在目录（例如 " + package.original_name + "）。");
             string extracted = Path.Combine(ExecutableFolder, "extracted");
             if (package.local_game_assets && !File.Exists(Path.Combine(extracted, "project.binary")))
                 throw new InvalidOperationException("请把本地已解包的原作资源放在原作同目录的 extracted 文件夹，确保其中有 project.binary。");
@@ -186,6 +183,54 @@ internal static class Program
             string hash = Hash(target);
             if (hash != launcherHash && (!File.Exists(originalLauncher) || hash != Hash(originalLauncher)))
                 throw new InvalidOperationException("目录中已有同名的 " + name + "，请先将它移到其他位置。");
+        }
+    }
+
+    private static string FindOriginalExecutable(Package package)
+    {
+        string selfName = Path.GetFileName(Assembly.GetExecutingAssembly().Location);
+        string[] excluded = { selfName, "modsetup.exe", "modstart.exe", "debug.exe" };
+        string[] candidates = Directory.GetFiles(ExecutableFolder, "*.exe")
+            .Where(path => !excluded.Any(name => String.Equals(Path.GetFileName(path), name, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(path => !String.Equals(Path.GetFileName(path), package.original_name, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(path => new FileInfo(path).Length)
+            .ToArray();
+
+        string exact = candidates.FirstOrDefault(path =>
+            new FileInfo(path).Length == package.original_size && Hash(path) == package.original_sha256);
+        if (exact != null)
+            return exact;
+
+        return candidates.FirstOrDefault(path =>
+            IsLikelyGodotGame(path) && (
+                String.Equals(Path.GetFileName(path), package.original_name, StringComparison.OrdinalIgnoreCase) ||
+                Path.GetFileName(path).IndexOf("ふしだら幻想郷", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                HasGodotPackTrailer(path)));
+    }
+
+    private static bool IsLikelyGodotGame(string path)
+    {
+        var info = new FileInfo(path);
+        return info.Exists && info.Length >= 20L * 1024 * 1024;
+    }
+
+    private static bool HasGodotPackTrailer(string path)
+    {
+        try
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                if (stream.Length < 4)
+                    return false;
+                stream.Seek(-4, SeekOrigin.End);
+                byte[] tail = new byte[4];
+                return stream.Read(tail, 0, 4) == 4 &&
+                    tail[0] == (byte)'G' && tail[1] == (byte)'D' && tail[2] == (byte)'P' && tail[3] == (byte)'C';
+            }
+        }
+        catch (IOException)
+        {
+            return false;
         }
     }
 
