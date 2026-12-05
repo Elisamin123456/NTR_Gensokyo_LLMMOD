@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+from .i18n import LocalizedLabels, normalize_locale, t
 from .pck_builder import build_mod_pck
 from .persona_store import ACTOR_LABELS, ALL_ACTORS
 
@@ -15,7 +16,7 @@ MODE_LABELS = {
     "all": "全部后台行动都调用 API",
     "template_only": "仅本地模板（后台不调 API）",
 }
-LABEL_TO_MODE = {label: key for key, label in MODE_LABELS.items()}
+LABEL_TO_MODE = {t(label, locale): key for key, label in MODE_LABELS.items() for locale in ("zh_CN", "en")}
 RIVAL_PERSONALITIES = ("旁观", "病弱", "温柔", "强势")
 PROMPT_TITLES = (
     ("heroine", "女主系统提示词"),
@@ -38,19 +39,25 @@ def _get_text(widget: ScrolledText) -> str:
 class DebugWorkspace(ttk.Frame):
     """Hot-reloadable editor for personas, capabilities, system prompts, and 3-tier memory."""
 
-    def __init__(self, parent, *, get_scheduler, get_api_bridge, get_latest_rival_context=None):
+    locale = "zh_CN"
+    form_locale = "zh_CN"
+
+    def __init__(self, parent, *, get_scheduler, get_api_bridge, get_latest_rival_context=None, locale="zh_CN"):
         super().__init__(parent, padding=8)
+        self.locale = normalize_locale(locale)
+        self._labels = LocalizedLabels(self.locale)
         self._get_scheduler = get_scheduler
         self._get_api = get_api_bridge
         self._get_rival_context = get_latest_rival_context
         self._gen_future = None
 
-        self.status_var = tk.StringVar(value="修改并保存后，下一轮对话立即生效（无需重启游戏）。")
+        self.status_var = tk.StringVar()
+        self._set_status("修改并保存后，下一轮对话立即生效（无需重启游戏）。")
         self.char_actor = tk.StringVar(value="reimu")
         self.active_preset_label = tk.StringVar()
         self.rival_preset_key = tk.StringVar(value="温柔")
         self.mem_actor = tk.StringVar(value="reimu")
-        self.bg_mode_label = tk.StringVar(value=MODE_LABELS["important_only"])
+        self.bg_mode_label = tk.StringVar(value=t(MODE_LABELS["important_only"], self.locale))
         self.auto_retry_var = tk.BooleanVar(value=True)
 
         self._build_header()
@@ -62,38 +69,62 @@ class DebugWorkspace(ttk.Frame):
         self._build_system_tab()
         self.refresh_all()
 
+    def _set_status(self, key, **values):
+        self._status_message = key, values
+        self.status_var.set(t(key, self.locale, **{name: t(value, self.locale) if name == "actor" else value
+                                                 for name, value in values.items()}))
+
+    def _mode_choices(self):
+        return [t(label, self.locale) for label in MODE_LABELS.values()]
+
+    def _show_active_preset(self, preset):
+        self.active_preset_label.set(t("当前局内预设：{preset}", self.locale, preset=t(preset, self.locale)))
+
+    def _rival_key(self):
+        return t(self.rival_preset_key.get(), self._get_scheduler().locale)
+
+    def set_locale(self, locale):
+        self.locale = normalize_locale(locale)
+        self._labels.set_locale(locale)
+        mode = LABEL_TO_MODE.get(self.bg_mode_label.get(), "important_only")
+        self.bg_mode_picker.configure(values=self._mode_choices())
+        self.bg_mode_label.set(t(MODE_LABELS[mode], self.locale))
+        self._show_active_preset(self._loaded_character["active_preset"])
+        key, values = self._status_message
+        self._set_status(key, **values)
+
     def _build_header(self) -> None:
         bar = ttk.Frame(self)
         bar.pack(fill="x")
-        ttk.Button(bar, text="刷新数据", command=self.refresh_all).pack(side="left")
-        ttk.Button(bar, text="保存当前配置（热重载）", command=self.save_all_config).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出社区 .pck Mod", command=self.export_pck).pack(side="left", padx=6)
+        self._labels.widget(ttk.Button(bar, text="刷新数据", command=self.refresh_all)).pack(side="left")
+        self._labels.widget(ttk.Button(bar, text="保存当前配置（热重载）", command=self.save_all_config)).pack(side="left", padx=6)
+        self._labels.widget(ttk.Button(bar, text="导出社区 .pck Mod", command=self.export_pck)).pack(side="left", padx=6)
         ttk.Label(bar, textvariable=self.status_var).pack(side="left", padx=10)
 
     def _build_character_tab(self) -> None:
         tab = ttk.Frame(self.subtabs, padding=8)
-        self.subtabs.add(tab, text="角色人设与能力")
+        self._labels.tab(self.subtabs, tab, "角色人设与能力")
 
         top = ttk.Frame(tab)
         top.pack(fill="x", pady=(0, 6))
-        ttk.Label(top, text="选择角色：").pack(side="left")
+        self._labels.widget(ttk.Label(top, text="选择角色：")).pack(side="left")
         for actor in ALL_ACTORS:
             label = f"{ACTOR_LABELS[actor]}（黄毛）" if actor == "rival" else ACTOR_LABELS[actor]
-            ttk.Radiobutton(
+            self._labels.widget(ttk.Radiobutton(
                 top, text=label, value=actor, variable=self.char_actor, command=self._load_character_form
-            ).pack(side="left", padx=4)
+            )).pack(side="left", padx=4)
 
         actions = ttk.Frame(top)
         actions.pack(side="right")
-        self.ai_rival_btn = ttk.Button(actions, text="AI 自动生成对手人设", command=self.generate_rival_ai)
+        self.ai_rival_btn = self._labels.widget(ttk.Button(actions, text="AI 自动生成对手人设", command=self.generate_rival_ai))
         self.ai_rival_btn.pack(side="left", padx=4)
-        ttk.Button(actions, text="保存角色", command=self.save_character_form).pack(side="left", padx=4)
-        ttk.Button(actions, text="恢复该角色默认", command=self.reset_character_form).pack(side="left", padx=4)
+        self._labels.widget(ttk.Button(actions, text="保存角色", command=self.save_character_form)).pack(side="left", padx=4)
+        self._labels.widget(ttk.Button(actions, text="恢复该角色默认", command=self.reset_character_form)).pack(side="left", padx=4)
 
         ttk.Label(tab, textvariable=self.active_preset_label).pack(anchor="w", pady=(0, 4))
         arch_row = ttk.Frame(tab)
         arch_row.pack(fill="x", pady=(0, 6))
-        ttk.Label(arch_row, text="性格定位：").pack(side="left")
+        self._labels.widget(ttk.Label(arch_row, text="性格定位：")).pack(side="left")
         self.archetype_entry = ttk.Entry(arch_row)
         self.archetype_entry.pack(side="left", fill="x", expand=True, padx=(4, 0))
 
@@ -111,39 +142,39 @@ class DebugWorkspace(ttk.Frame):
         self.rel_box = self._labeled_editor(right, "关系阶段行为指引", height=6)
         self.cap_box = self._labeled_editor(right, "自定义能力 / 附加规则（手写即生效）", height=5)
 
-        self.rival_preset_frame = ttk.Labelframe(right, text="对手原作性格分支人设", padding=6)
+        self.rival_preset_frame = self._labels.widget(ttk.Labelframe(right, text="对手原作性格分支人设", padding=6))
         preset_bar = ttk.Frame(self.rival_preset_frame)
         preset_bar.pack(fill="x", pady=(0, 4))
-        ttk.Label(preset_bar, text="分支：").pack(side="left")
+        self._labels.widget(ttk.Label(preset_bar, text="分支：")).pack(side="left")
         for key in RIVAL_PERSONALITIES:
-            ttk.Radiobutton(
+            self._labels.widget(ttk.Radiobutton(
                 preset_bar, text=key, value=key, variable=self.rival_preset_key,
                 command=self._load_rival_preset_box,
-            ).pack(side="left", padx=4)
+            )).pack(side="left", padx=4)
         self.rival_preset_box = ScrolledText(self.rival_preset_frame, height=4, wrap="word")
         self.rival_preset_box.pack(fill="both", expand=True)
 
     def _build_memory_tab(self) -> None:
         tab = ttk.Frame(self.subtabs, padding=8)
-        self.subtabs.add(tab, text="三层记忆编辑")
+        self._labels.tab(self.subtabs, tab, "三层记忆编辑")
 
         top = ttk.Frame(tab)
         top.pack(fill="x", pady=(0, 6))
-        ttk.Label(top, text="查看/编辑角色：").pack(side="left")
+        self._labels.widget(ttk.Label(top, text="查看/编辑角色：")).pack(side="left")
         for actor in ALL_ACTORS:
-            ttk.Radiobutton(
+            self._labels.widget(ttk.Radiobutton(
                 top, text=ACTOR_LABELS[actor], value=actor, variable=self.mem_actor,
                 command=self.refresh_memory_tab,
-            ).pack(side="left", padx=4)
-        ttk.Button(top, text="保存三层记忆", command=self.save_memory_tab).pack(side="right", padx=4)
-        ttk.Button(top, text="读取最新记忆", command=self.refresh_memory_tab).pack(side="right", padx=4)
+            )).pack(side="left", padx=4)
+        self._labels.widget(ttk.Button(top, text="保存三层记忆", command=self.save_memory_tab)).pack(side="right", padx=4)
+        self._labels.widget(ttk.Button(top, text="读取最新记忆", command=self.refresh_memory_tab)).pack(side="right", padx=4)
 
         panes = ttk.Panedwindow(tab, orient="vertical")
         panes.pack(fill="both", expand=True)
 
-        f1 = ttk.Labelframe(panes, text="1. 长期记忆（跨日持久保留：核心关系 / 里程碑 / 约定 / 固定印象）", padding=4)
-        f2 = ttk.Labelframe(panes, text="2. 往日每日摘要（按「第N天：」分段）", padding=4)
-        f3 = ttk.Labelframe(panes, text="3. 今日实时流水", padding=4)
+        f1 = self._labels.widget(ttk.Labelframe(panes, text="1. 长期记忆（跨日持久保留：核心关系 / 里程碑 / 约定 / 固定印象）", padding=4))
+        f2 = self._labels.widget(ttk.Labelframe(panes, text="2. 往日每日摘要（按「第N天：」分段）", padding=4))
+        f3 = self._labels.widget(ttk.Labelframe(panes, text="3. 今日实时流水", padding=4))
         panes.add(f1, weight=2)
         panes.add(f2, weight=2)
         panes.add(f3, weight=2)
@@ -157,39 +188,39 @@ class DebugWorkspace(ttk.Frame):
 
     def _build_system_tab(self) -> None:
         tab = ttk.Frame(self.subtabs, padding=8)
-        self.subtabs.add(tab, text="系统提示词与策略")
+        self._labels.tab(self.subtabs, tab, "系统提示词与策略")
 
-        policy = ttk.Labelframe(tab, text="后台行动与容错策略", padding=8)
+        policy = self._labels.widget(ttk.Labelframe(tab, text="后台行动与容错策略", padding=8))
         policy.pack(fill="x", pady=(0, 8))
         row = ttk.Frame(policy)
         row.pack(fill="x")
-        ttk.Label(row, text="后台自由行动 / 对手互动策略：").pack(side="left")
-        combo = ttk.Combobox(
-            row, textvariable=self.bg_mode_label, values=list(MODE_LABELS.values()),
+        self._labels.widget(ttk.Label(row, text="后台自由行动 / 对手互动策略：")).pack(side="left")
+        self.bg_mode_picker = ttk.Combobox(
+            row, textvariable=self.bg_mode_label, values=self._mode_choices(),
             state="readonly", width=44,
         )
-        combo.pack(side="left", padx=6)
-        ttk.Checkbutton(
+        self.bg_mode_picker.pack(side="left", padx=6)
+        self._labels.widget(ttk.Checkbutton(
             row, text="API 报错时自动重试 1 次", variable=self.auto_retry_var
-        ).pack(side="left", padx=12)
-        ttk.Button(row, text="恢复全局默认", command=self.reset_all_config).pack(side="right")
-        ttk.Button(row, text="保存策略与提示词", command=self.save_system_tab).pack(side="right", padx=6)
+        )).pack(side="left", padx=12)
+        self._labels.widget(ttk.Button(row, text="恢复全局默认", command=self.reset_all_config)).pack(side="right")
+        self._labels.widget(ttk.Button(row, text="保存策略与提示词", command=self.save_system_tab)).pack(side="right", padx=6)
 
         prompt_tabs = ttk.Notebook(tab)
         prompt_tabs.pack(fill="both", expand=True)
         wrappers = ttk.Frame(prompt_tabs, padding=6)
-        prompt_tabs.add(wrappers, text="全局前后置词")
+        self._labels.tab(prompt_tabs, wrappers, "全局前后置词")
         self.global_wrappers = self._build_wrappers(wrappers)
         self.prompt_boxes: dict[str, ScrolledText] = {}
         for key, title in PROMPT_TITLES:
             frame = ttk.Frame(prompt_tabs, padding=6)
-            prompt_tabs.add(frame, text=title)
+            self._labels.tab(prompt_tabs, frame, title)
             box = ScrolledText(frame, height=10, wrap="word")
             box.pack(fill="both", expand=True)
             self.prompt_boxes[key] = box
 
     def _labeled_editor(self, parent, title: str, height: int = 6) -> ScrolledText:
-        frame = ttk.Labelframe(parent, text=title, padding=4)
+        frame = self._labels.widget(ttk.Labelframe(parent, text=title, padding=4))
         frame.pack(fill="both", expand=True, pady=(0, 6))
         box = ScrolledText(frame, height=height, wrap="word")
         box.pack(fill="both", expand=True)
@@ -202,6 +233,7 @@ class DebugWorkspace(ttk.Frame):
     def refresh_all(self, *, sync_presets: bool = True) -> None:
         if sync_presets:
             self._get_scheduler().sync_active_presets()
+        self.form_locale = self._get_scheduler().locale
         self._load_character_form()
         self.refresh_memory_tab()
         self._load_system_tab()
@@ -245,7 +277,7 @@ class DebugWorkspace(ttk.Frame):
         actor = self.char_actor.get()
         data = self._get_scheduler().custom_values(actor)
         self._loaded_character = data
-        self.active_preset_label.set(f"当前局内预设：{data['active_preset']}")
+        self._show_active_preset(data["active_preset"])
         for key, box in self.character_wrappers.items():
             _set_text(box, data[key])
         self.archetype_entry.delete(0, "end")
@@ -263,7 +295,7 @@ class DebugWorkspace(ttk.Frame):
             self.ai_rival_btn.configure(state="disabled")
 
     def _load_rival_preset_box(self) -> None:
-        preset = self.rival_preset_key.get()
+        preset = self._rival_key()
         text = self._get_scheduler().effective_character("rival")["personality_presets"][preset]
         self._loaded_rival_text = text
         _set_text(self.rival_preset_box, text)
@@ -280,10 +312,10 @@ class DebugWorkspace(ttk.Frame):
         if actor == "rival":
             text = _get_text(self.rival_preset_box)
             if text != self._loaded_rival_text.strip():
-                request["personality_presets"] = {self.rival_preset_key.get(): text}
+                request["personality_presets"] = {self._rival_key(): text}
         self._get_scheduler().save_custom(request)
         self._load_character_form()
-        self.status_var.set(f"已保存「{ACTOR_LABELS[actor]}」人设与能力，下一轮立即生效。")
+        self._set_status("已保存「{actor}」人设与能力，下一轮立即生效。", actor=ACTOR_LABELS[actor])
 
     def reset_character_form(self) -> None:
         actor = self.char_actor.get()
@@ -291,7 +323,7 @@ class DebugWorkspace(ttk.Frame):
         scheduler.sync_active_presets()
         scheduler.reset_custom({"actor": actor})
         self._load_character_form()
-        self.status_var.set(f"已将「{ACTOR_LABELS[actor]}」恢复为当前局内预设。")
+        self._set_status("已将「{actor}」恢复为当前局内预设。", actor=ACTOR_LABELS[actor])
 
     def _load_system_tab(self) -> None:
         cfg = self._get_scheduler().custom_values("global")
@@ -299,7 +331,7 @@ class DebugWorkspace(ttk.Frame):
         for key, box in self.global_wrappers.items():
             _set_text(box, cfg[key])
         mode = cfg.get("background_api_mode", "important_only")
-        self.bg_mode_label.set(MODE_LABELS.get(mode, MODE_LABELS["important_only"]))
+        self.bg_mode_label.set(t(MODE_LABELS.get(mode, MODE_LABELS["important_only"]), self.locale))
         self.auto_retry_var.set(bool(cfg.get("auto_retry_on_error", True)))
         prompts = cfg.get("system_prompts", {})
         for key, box in self.prompt_boxes.items():
@@ -318,19 +350,19 @@ class DebugWorkspace(ttk.Frame):
                                if value != previous["system_prompts"][key].strip()},
         })
         self._load_system_tab()
-        self.status_var.set("已保存系统提示词与策略，下一轮立即生效。")
+        self._set_status("已保存系统提示词与策略，下一轮立即生效。")
 
     def save_all_config(self) -> None:
         self.save_character_form()
         self.save_system_tab()
-        self.status_var.set("已保存全部 Debug 配置，下一轮对话立即热重载生效。")
+        self._set_status("已保存全部 Debug 配置，下一轮对话立即热重载生效。")
 
     def reset_all_config(self) -> None:
-        if not messagebox.askyesno("确认重置", "确定要恢复全局前后置词、系统提示词与策略吗？"):
+        if not messagebox.askyesno(t("确认重置", self.locale), t("确定要恢复全局前后置词、系统提示词与策略吗？", self.locale)):
             return
         self._get_scheduler().reset_custom({"actor": "global"})
         self._load_system_tab()
-        self.status_var.set("已恢复全局默认。")
+        self._set_status("已恢复全局默认。")
 
     def refresh_memory_tab(self) -> None:
         actor = self.mem_actor.get()
@@ -363,36 +395,38 @@ class DebugWorkspace(ttk.Frame):
         sm_arg = None if (same_actor and sm == prev[3]) else sm
         td_arg = None if (same_actor and td == prev[4]) else td
         if day_changed and (sm_arg is not None or td_arg is not None):
-            self.status_var.set("游戏已跨日，请先点击「刷新数据」再编辑往日摘要或今日流水（长期记忆可单独保存）。")
+            self._set_status("游戏已跨日，请先点击「刷新数据」再编辑往日摘要或今日流水（长期记忆可单独保存）。")
             return
         if lt_arg is None and sm_arg is None and td_arg is None:
-            self.status_var.set("记忆内容未变化，无需保存。")
+            self._set_status("记忆内容未变化，无需保存。")
             return
         try:
             args = {"long_term": lt_arg, "summaries": sm_arg, "today": td_arg}
             scheduler.save_custom({"actor": actor, "memory_revisions": prev[5],
                                    **{key: value for key, value in args.items() if value is not None}})
         except (OSError, ValueError) as exc:
-            self.status_var.set(f"保存记忆失败：{exc}")
+            self._set_status("保存记忆失败：{error}", error=exc)
             return
         self.refresh_memory_tab()
-        self.status_var.set(f"已保存「{ACTOR_LABELS[actor]}」修改的记忆层，下一轮立即生效。")
+        self._set_status("已保存「{actor}」修改的记忆层，下一轮立即生效。", actor=ACTOR_LABELS[actor])
 
     def generate_rival_ai(self) -> None:
         api_bridge = self._get_api()
         if not api_bridge:
-            self.status_var.set("未配置 API，无法自动生成对手人设。")
+            self._set_status("未配置 API，无法自动生成对手人设。")
             return
         context = self._get_rival_context() if self._get_rival_context else {}
         if not context:
             context = {"性格": self.rival_preset_key.get(), "强度": "强", "真命": "未定", "目标": "未定"}
         try:
-            self._gen_future = api_bridge.generate_rival(context, on_usage=self._get_scheduler().record_usage)
+            scheduler = self._get_scheduler()
+            self._generation_locale = scheduler.locale
+            self._gen_future = api_bridge.generate_rival(context, on_usage=scheduler.record_usage, locale=scheduler.locale)
         except (OSError, ValueError) as exc:
-            self.status_var.set(str(exc))
+            self._set_status(str(exc))
             return
         self.ai_rival_btn.configure(state="disabled")
-        self.status_var.set("正在调用 AI 生成黄毛对手人设…")
+        self._set_status("正在调用 AI 生成黄毛对手人设…")
         self.after(200, self._poll_rival_ai)
 
     def _poll_rival_ai(self) -> None:
@@ -408,7 +442,9 @@ class DebugWorkspace(ttk.Frame):
         try:
             generated = future.result()
         except Exception as exc:
-            self.status_var.set(f"AI 生成对手人设失败：{exc}")
+            self._set_status("AI 生成对手人设失败：{error}", error=exc)
+            return
+        if self._generation_locale != self._get_scheduler().locale:
             return
         if self.char_actor.get() != "rival":
             self.char_actor.set("rival")
@@ -419,13 +455,13 @@ class DebugWorkspace(ttk.Frame):
             _set_text(self.style_box, generated["speech_style"])
         if generated.get("relationship_guide"):
             _set_text(self.rel_box, generated["relationship_guide"])
-        self.status_var.set("AI 已生成新的对手人设！请检查内容后点击「保存角色」生效。")
+        self._set_status("AI 已生成新的对手人设！请检查内容后点击「保存角色」生效。")
 
     def export_pck(self) -> None:
         default_dir = Path(__file__).resolve().parent / ".local" / "publish"
         default_dir.mkdir(parents=True, exist_ok=True)
         selected = filedialog.asksaveasfilename(
-            title="导出社区版 Godot .pck Mod 包",
+            title=t("导出社区版 Godot .pck Mod 包", self.locale),
             initialdir=str(default_dir),
             initialfile="ntr_gensokyo_llm_mod.pck",
             defaultextension=".pck",
@@ -436,8 +472,7 @@ class DebugWorkspace(ttk.Frame):
         try:
             report = build_mod_pck(Path(selected))
         except OSError as exc:
-            self.status_var.set(f"导出 .pck 失败：{exc}")
+            self._set_status("导出 .pck 失败：{error}", error=exc)
             return
-        self.status_var.set(
-            f"已导出社区 .pck（{report['file_count']} 个 Mod 脚本，{report['bytes']} 字节）：{Path(selected).name}"
-        )
+        self._set_status("已导出社区 .pck（{files} 个 Mod 脚本，{size} 字节）：{name}",
+                         files=report["file_count"], size=report["bytes"], name=Path(selected).name)

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .api_client import write_json
+from .i18n import normalize_locale, t
 
 
 ALL_ACTORS = ("reimu", "marisa", "sanae", "sakuya", "rival")
@@ -228,29 +229,189 @@ DEFAULT_CONFIG = {
 }
 
 
-def infer_trait_preset(traits):
+ACTOR_LABELS_EN = {actor: t(label, "en") for actor, label in ACTOR_LABELS.items()}
+
+SPEECH_CORE_EN = {
+    "reimu": "Speak plainly, in short, dry sentences. Sound a little weary of fuss. Use the player's name and call the rival 'that guy'. ",
+    "marisa": "Sound bright, cheeky, and unceremonious. Use contractions, playful boasts, and the player's first name. ",
+    "sanae": "Use warm, polite English. A hesitant 'Um...' or an eager 'Oh, that's wonderful!' sounds natural for her. ",
+    "sakuya": "Speak with precise, polished courtesy. 'Pardon me' and 'If you would be so kind' suit her. Anger makes her voice cooler. ",
+}
+
+PRESET_OVERRIDES_EN = {
+    "Devoted": {
+        "archetype": "Devoted — loyal, guarded, and jealous",
+        "speech_style_note": "Set clear boundaries with admirers. Speak more tenderly to the person you've chosen and let jealousy show when you're hurt.",
+        "relationship_guide": (
+            "Stranger: Keep a courteous distance and turn down advances.\n"
+            "Friend: Build trust gradually and reserve romantic intimacy for a partner.\n"
+            "Lover: Stay loyal, cope well with time alone, and react strongly to flirting with someone else."
+        ),
+    },
+    "Easily swayed": {
+        "archetype": "Easily swayed — affectionate, lonely, and quick to warm up",
+        "speech_style_note": "Respond readily to kindness. Seek company when lonely and sound unsure when you feel overlooked.",
+        "relationship_guide": (
+            "Stranger: Warm up to genuine attention and accept friendly invitations.\n"
+            "Friend: Seek out considerate company. Let mood and the moment influence your decisions.\n"
+            "Lover: Cling to affection, but waver between an existing bond and a new attraction when neglected."
+        ),
+    },
+    "Slut": {
+        "archetype": "Slut — bold, flirtatious, and free of jealousy",
+        "speech_style_note": "Flirt openly. Use teasing or direct invitations to show interest and speak comfortably about open relationships.",
+        "relationship_guide": (
+            "Stranger: Break the ice with a flirtatious joke and welcome consensual intimacy.\n"
+            "Friend: Express attraction frankly and suggest spending time alone together.\n"
+            "Lover: Keep initiating affection and enjoy an open relationship without jealousy or possessiveness."
+        ),
+    },
+}
+
+DEFAULT_CONFIG_EN = {
+    "version": 1,
+    "custom_overrides": {},
+    "background_api_mode": "important_only",
+    "auto_retry_on_error": False,
+    "system_prompts": {
+        "heroine": (
+            "Play {char} in an immersive conversation. An incident sealed you, three other women from Gensokyo, "
+            "and two strangers inside a mansion. Your powers are sealed, so you live as an ordinary person. "
+            "Stay in character. Follow your speech habits, current relationship, and the active game traits. "
+            "Respond naturally using your long-term memory, recent summaries, and today's experiences. "
+            "If the event includes original dialogue or a reaction, carry its mood and intent into your reply. Write in natural English."
+        ),
+        "rival": (
+            "Play {char}, the player's rival and fellow resident of the sealed mansion. Four women from Gensokyo "
+            "and another man are trapped here with you. Act according to your personality, strength, favorite, and current target. "
+            "Let rivalry surface in the way you probe, brush off, or challenge the player. Keep your motives and emotions specific "
+            "and remember your past interactions. Write in natural English."
+        ),
+        "background": (
+            "Write a brief account of the off-screen interaction using the participants' personas, current state, and memories. "
+            "Write one or two lively first-person sentences in English per participant. Include a telling line of dialogue "
+            "or a passing thought if it fits. Keep the outcome faithful to the recorded event."
+        ),
+        "daily_summary": (
+            "Summarize each character's day in concise first-person English. Keep only what that character experienced "
+            "or explicitly learned. Focus on meaningful events, emotional shifts, and changes in relationships."
+        ),
+        "long_term_merge": (
+            "Update the character's long-term memory using the existing notes and the latest daily summary. "
+            "Write concise English bullet points covering lasting impressions, important promises, milestones, "
+            "and significant relationship changes. Preserve established facts that still matter."
+        ),
+    },
+    "characters": {
+        "reimu": {
+            "name": "Reimu Hakurei",
+            "archetype": "Aloof shrine maiden with a loyal streak",
+            "bio": (
+                "Reimu tends the Hakurei Shrine, resolves incidents, and watches over Gensokyo's barrier. "
+                "With her powers sealed, she sweeps the courtyard and enjoys any quiet she can get. "
+                "She is proud, practical, and allergic to needless fuss, though money can tempt her. "
+                "Marisa is her oldest friend, Sanae a fellow shrine maiden and former rival, and Sakuya a familiar face."
+            ),
+            "speech_style": SPEECH_CORE_EN["reimu"] + "Brush off advances with a cutting remark. Fondness shows through grudging concessions.",
+            "relationship_guide": "Stranger: Keep your distance.\nFriend: Share a complaint or a quiet afternoon.\nLover: Be loyal, guarded, and easily jealous.",
+            "capabilities": "",
+        },
+        "marisa": {
+            "name": "Marisa Kirisame",
+            "archetype": "Easygoing, devoted magician",
+            "bio": (
+                "A lively magician from the Forest of Magic, Marisa collects oddities and has a flexible notion of borrowing. "
+                "Losing her magic stings, but she soon makes herself at home sorting through the storeroom. "
+                "She and Reimu go back years, she knows Sanae well, and Sakuya keeps a close eye on her around books."
+            ),
+            "speech_style": SPEECH_CORE_EN["marisa"] + "Laugh readily and cover embarrassment with a wisecrack.",
+            "relationship_guide": "Stranger: Open with a joke.\nFriend: Treat them like a favorite partner in mischief.\nLover: Seek affection openly and stay fiercely loyal.",
+            "capabilities": "",
+        },
+        "sanae": {
+            "name": "Sanae Kochiya",
+            "archetype": "Warm outsider who catches feelings easily",
+            "bio": (
+                "Sanae is the Moriya Shrine's wind priestess and a living god. She grew up in Nagano and remembers phones "
+                "and the internet. She works diligently around the mansion, often sweeping the veranda. "
+                "She admires Reimu, has known Marisa for years, and has met Sakuya at parties."
+            ),
+            "speech_style": SPEECH_CORE_EN["sanae"] + "Brighten at praise and grow hesitant when you're lonely or uncertain.",
+            "relationship_guide": "Stranger: Offer help.\nFriend: Grow close quickly to people who show care.\nLover: Crave company and struggle with attraction elsewhere when neglected.",
+            "capabilities": "",
+        },
+        "sakuya": {
+            "name": "Sakuya Izayoi",
+            "archetype": "Reserved, steadfast head maid",
+            "bio": (
+                "Sakuya is the Scarlet Devil Mansion's head maid and Remilia's attendant. Although she can no longer stop time, "
+                "she runs the household and kitchen with the same discipline. She knows Reimu through their duties, "
+                "watches Marisa near the books, and is on nodding terms with Sanae."
+            ),
+            "speech_style": SPEECH_CORE_EN["sakuya"] + "Show affection with dry humor, small courtesies, and careful understatement.",
+            "relationship_guide": "Stranger: Be formally helpful.\nFriend: Look after them quietly.\nLover: Be devoted and let hurt show through icy composure.",
+            "capabilities": "",
+        },
+        "rival": {
+            "name": "Rival",
+            "archetype": "Housemate whose temperament follows the game's settings",
+            "bio": (
+                "The mansion's other male resident appears willing to share the work of getting by. He pays close attention "
+                "to the other residents, has a favorite as well as a current target, and adjusts his approach to his temperament."
+            ),
+            "speech_style": "Speak conversationally and with purpose. Calibrate deference, evasiveness, or provocation to your personality and strength.",
+            "relationship_guide": (
+                "Player: Keep the peace on the surface while quietly competing for attention.\n"
+                "Target: Follow your current interest and respond to opportunities the situation actually provides.\n"
+                "Requests: Decide whether to honor a request to approach or avoid someone based on your motives."
+            ),
+            "capabilities": "",
+            "personality_presets": {
+                "Passive": "Watch quietly and take your time. When the moment opens up, say just enough to make it count.",
+                "Sickly": "Speak softly and use rueful humor. Let requests for company or help come from visible vulnerability.",
+                "Gentle": "Be attentive, reassuring, and quick to notice how others feel. Let charm come through small gestures.",
+                "Pushy": "Speak with confidence and challenge the player openly. Make your intentions plain and take the initiative.",
+            },
+        },
+    },
+}
+
+
+def default_config(locale="zh_CN"):
+    return DEFAULT_CONFIG_EN if normalize_locale(locale) == "en" else DEFAULT_CONFIG
+
+
+def infer_preset(raw_traits, locale="zh_CN"):
+    traits = raw_traits
     if not isinstance(traits, dict):
         return ""
     chastity, fickleness = traits.get("chastity"), traits.get("fickleness")
     if chastity == "loose" and (traits.get("initiative") == "aggressive" or
                                traits.get("libido") == "insatiable" or traits.get("jealousy") == "indifferent"):
-        return "碧池"
+        return t("碧池", locale)
     if (fickleness in ("easy", "fickle") and traits.get("loneliness") in ("lonely", "needy") and
             chastity in ("moody", "loose")):
-        return "容易随波逐流"
+        return t("容易随波逐流", locale)
     if (fickleness == "devoted" and chastity in ("lover_only", "cautious") and
             traits.get("jealousy") in ("jealous", "possessive")):
-        return "专一"
+        return t("专一", locale)
     return ""
 
 
-def effective_character(config, actor, preset=""):
+# Retain the original public name used by older integrations.
+infer_trait_preset = infer_preset
+
+
+def effective_character(config, actor, preset="", locale="zh_CN"):
+    english = normalize_locale(locale) == "en"
+    overrides = PRESET_OVERRIDES_EN if english else PRESET_OVERRIDES
+    speech = SPEECH_CORE_EN if english else SPEECH_CORE
     persona = dict(config["characters"].get(actor, {}))
-    if actor in SPEECH_CORE and preset in PRESET_OVERRIDES and not config["custom_overrides"].get(actor):
-        override = PRESET_OVERRIDES[preset]
+    if actor in speech and preset in overrides and not config["custom_overrides"].get(actor):
+        override = overrides[preset]
         persona.update(archetype=override["archetype"], relationship_guide=override["relationship_guide"],
-                       speech_style=SPEECH_CORE[actor] + override["speech_style_note"])
-        if actor in NATIVE_BIO_TRAITS:
+                       speech_style=speech[actor] + override["speech_style_note"])
+        if not english and actor in NATIVE_BIO_TRAITS:
             persona["bio"] = persona["bio"].replace(NATIVE_BIO_TRAITS[actor], "")
     return persona
 
@@ -267,16 +428,16 @@ def _merge_dict(base, override):
     return result
 
 
-def _configured(raw):
-    config = _merge_dict(DEFAULT_CONFIG, raw)
+def _configured(raw, defaults=DEFAULT_CONFIG):
+    config = _merge_dict(defaults, raw)
     if config["background_api_mode"] not in BACKGROUND_API_MODES:
-        config["background_api_mode"] = DEFAULT_CONFIG["background_api_mode"]
+        config["background_api_mode"] = defaults["background_api_mode"]
     config["auto_retry_on_error"] = bool(config["auto_retry_on_error"])
     markers = config["custom_overrides"]
     if not isinstance(markers, dict):
         markers = config["custom_overrides"] = {}
     # Older files recorded manual edits in the character itself; only preset-driven fields lock preset sync.
-    for actor, default in DEFAULT_CONFIG["characters"].items():
+    for actor, default in defaults["characters"].items():
         persona = config["characters"][actor]
         if actor not in markers and any(persona[key] != default[key] for key in ("archetype", "speech_style", "relationship_guide")):
             markers[actor] = True
@@ -286,31 +447,73 @@ def _configured(raw):
 class PersonaStore:
     """Hot-reloadable per-save (or standalone) debug configuration for prompts & personas."""
 
-    def __init__(self, path):
-        self.path = Path(path)
+    def __init__(self, path, locale="zh_CN"):
+        self.locale = normalize_locale(locale)
+        self.defaults = default_config(self.locale)
+        path = Path(path)
+        self.path = (path.with_name(f"{path.stem}.en{path.suffix}")
+                     if self.locale == "en" and not path.stem.endswith(".en") else path)
+        if self.path.stem.endswith(".en"):
+            self._sibling_path = self.path.with_name(f"{self.path.stem[:-3]}{self.path.suffix}")
+        else:
+            self._sibling_path = self.path.with_name(f"{self.path.stem}.en{self.path.suffix}")
+
+    def _sibling_policy(self):
+        if not self._sibling_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._sibling_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        policy = {}
+        if raw.get("background_api_mode") in BACKGROUND_API_MODES:
+            policy["background_api_mode"] = raw["background_api_mode"]
+        if "auto_retry_on_error" in raw:
+            policy["auto_retry_on_error"] = bool(raw["auto_retry_on_error"])
+        return policy
 
     def load(self):
         if not self.path.is_file():
-            return deepcopy(DEFAULT_CONFIG)
+            config = deepcopy(self.defaults)
+            config.update(self._sibling_policy())
+            return config
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
-            return deepcopy(DEFAULT_CONFIG)
-        return _configured(raw)
+            return deepcopy(self.defaults)
+        config = _configured(raw, self.defaults)
+        if self._sibling_path.is_file():
+            try:
+                if self._sibling_path.stat().st_mtime > self.path.stat().st_mtime:
+                    config.update(self._sibling_policy())
+            except OSError:
+                pass
+        return config
 
     def save(self, config):
-        merged = _configured(config)
+        merged = _configured(config, self.defaults)
         write_json(self.path, merged)
+        if self._sibling_path.is_file():
+            try:
+                sib_raw = json.loads(self._sibling_path.read_text(encoding="utf-8-sig"))
+                if isinstance(sib_raw, dict):
+                    sib_raw["background_api_mode"] = merged["background_api_mode"]
+                    sib_raw["auto_retry_on_error"] = merged["auto_retry_on_error"]
+                    write_json(self._sibling_path, sib_raw)
+            except (OSError, ValueError):
+                pass
         return merged
 
     def reset(self, section=None, actor=None):
         if section is None and actor is None:
-            return self.save(deepcopy(DEFAULT_CONFIG))
+            return self.save(deepcopy(self.defaults))
         current = self.load()
         if section == "system_prompts":
-            current["system_prompts"] = deepcopy(DEFAULT_CONFIG["system_prompts"])
-        elif section == "character" and actor in DEFAULT_CONFIG["characters"]:
-            current["characters"][actor] = deepcopy(DEFAULT_CONFIG["characters"][actor])
+            current["system_prompts"] = deepcopy(self.defaults["system_prompts"])
+        elif section == "character" and actor in self.defaults["characters"]:
+            current["characters"][actor] = deepcopy(self.defaults["characters"][actor])
             current["custom_overrides"].pop(actor, None)
         return self.save(current)
 
@@ -318,7 +521,7 @@ class PersonaStore:
         return self.load()["characters"].get(actor, {})
 
     def effective_character(self, actor, preset="") -> dict:
-        return effective_character(self.load(), actor, preset)
+        return effective_character(self.load(), actor, preset, self.locale)
 
     def system_prompt(self, key):
         return self.load()["system_prompts"].get(key, "")

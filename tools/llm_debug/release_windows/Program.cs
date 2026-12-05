@@ -14,7 +14,13 @@ using System.Windows.Forms;
 
 internal static class Program
 {
-    private const string Product = "日志 Mod";
+    private static readonly bool Chinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+    private static readonly string Product = Text("日志 Mod", "Log Mod");
+
+    private static string Text(string chinese, string english)
+    {
+        return Chinese ? chinese : english;
+    }
     private const string SupportFolder = ".llm_mod";
     private static readonly string ExecutableFolder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
     private static readonly string Support = Path.Combine(ExecutableFolder, SupportFolder);
@@ -28,7 +34,8 @@ internal static class Program
 #if INSTALLER
             Install();
             if (!quiet)
-                MessageBox.Show("安装完成。modstart.exe 启动游戏，debug.exe 启动游戏和调试器。", Product);
+                MessageBox.Show(Text("安装完成。modstart.exe 启动游戏，debug.exe 启动游戏和调试器。",
+                    "Installation complete. Use modstart.exe to play or debug.exe to open the game with the Debugger."), Product);
             return 0;
 #else
             return Launch(args);
@@ -44,7 +51,14 @@ internal static class Program
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             if (!quiet)
-                MessageBox.Show(error.Message, Product, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            {
+#if INSTALLER
+                string heading = Text("安装失败。", "Installation failed.");
+#else
+                string heading = Text("启动失败。", "Could not start the Mod.");
+#endif
+                MessageBox.Show(heading + Environment.NewLine + error.Message, Product, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
             return 1;
         }
     }
@@ -71,10 +85,12 @@ internal static class Program
 
             string original = FindOriginalExecutable(package);
             if (original == null)
-                throw new InvalidOperationException("请把安装器放到原作游戏 EXE 所在目录（例如 " + package.original_name + "）。");
+                throw new InvalidOperationException(Text("请把安装器放到原作游戏 EXE 所在目录（例如 " + package.original_name + "）。",
+                    "Place the installer in the same folder as the original game executable (for example, " + package.original_name + ")."));
             string extracted = Path.Combine(ExecutableFolder, "extracted");
             if (package.local_game_assets && !File.Exists(Path.Combine(extracted, "project.binary")))
-                throw new InvalidOperationException("请把本地已解包的原作资源放在原作同目录的 extracted 文件夹，确保其中有 project.binary。");
+                throw new InvalidOperationException(Text("请把本地已解包的原作资源放在原作同目录的 extracted 文件夹，确保其中有 project.binary。",
+                    "Place the extracted game resources in an extracted folder next to the original game. Make sure it contains project.binary."));
 
             Directory.CreateDirectory(Support);
             string id = package.release_id + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
@@ -145,10 +161,12 @@ internal static class Program
             {
                 process.Kill();
                 process.WaitForExit();
-                throw new InvalidOperationException("等待原作载入 Mod 超时。日志 " + log);
+                throw new InvalidOperationException(Text("等待原作载入 Mod 超时。日志 " + log,
+                    "The game timed out while loading the Mod. See " + log));
             }
             if (process.ExitCode != 0 || !File.Exists(marker))
-                throw new InvalidOperationException("原作未能载入 Mod 或读取 Prompt 数据。日志 " + log);
+                throw new InvalidOperationException(Text("原作未能载入 Mod 或读取 Prompt 数据。日志 " + log,
+                    "The game could not load the Mod or read its prompt data. See " + log));
         }
         File.Delete(marker);
     }
@@ -168,7 +186,8 @@ internal static class Program
             string error = process.StandardError.ReadToEnd();
             process.WaitForExit();
             if (process.ExitCode != 0)
-                throw new InvalidOperationException("无法使用本地解包资源安装 Mod。\n" + error);
+                throw new InvalidOperationException(Text("无法使用本地解包资源安装 Mod。\n" + error,
+                    "The Mod could not be installed using the extracted game resources.\n" + error));
         }
     }
 
@@ -182,7 +201,8 @@ internal static class Program
                 continue;
             string hash = Hash(target);
             if (hash != launcherHash && (!File.Exists(originalLauncher) || hash != Hash(originalLauncher)))
-                throw new InvalidOperationException("目录中已有同名的 " + name + "，请先将它移到其他位置。");
+                throw new InvalidOperationException(Text("目录中已有同名的 " + name + "，请先将它移到其他位置。",
+                    "A file named " + name + " already exists in this folder. Move it before installing."));
         }
     }
 
@@ -201,11 +221,14 @@ internal static class Program
         if (exact != null)
             return exact;
 
-        return candidates.FirstOrDefault(path =>
-            IsLikelyGodotGame(path) && (
-                String.Equals(Path.GetFileName(path), package.original_name, StringComparison.OrdinalIgnoreCase) ||
-                Path.GetFileName(path).IndexOf("ふしだら幻想郷", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                HasGodotPackTrailer(path)));
+        return candidates
+            .OrderByDescending(path => HasGodotPackTrailer(path))
+            .ThenBy(path => !String.Equals(Path.GetFileName(path), package.original_name, StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault(path =>
+                IsLikelyGodotGame(path) && (
+                    HasGodotPackTrailer(path) ||
+                    String.Equals(Path.GetFileName(path), package.original_name, StringComparison.OrdinalIgnoreCase) ||
+                    Path.GetFileName(path).IndexOf("ふしだら幻想郷", StringComparison.OrdinalIgnoreCase) >= 0));
     }
 
     private static bool IsLikelyGodotGame(string path)
@@ -258,10 +281,12 @@ internal static class Program
     {
         string release = ActiveRelease();
         if (release == null)
-            throw new InvalidOperationException("请先运行同目录的 modsetup.exe。");
+            throw new InvalidOperationException(Text("请先运行同目录的 modsetup.exe。",
+                    "Run modsetup.exe from this folder first."));
         string original = File.ReadAllText(Path.Combine(release, "original.txt"), Encoding.UTF8).Trim();
         if (Path.GetFileName(original) != original || !File.Exists(Path.Combine(ExecutableFolder, original)))
-            throw new InvalidOperationException("同目录的原作 EXE 已移动。请恢复它，或重新运行 modsetup.exe。");
+            throw new InvalidOperationException(Text("同目录的原作 EXE 已移动。请恢复它，或重新运行 modsetup.exe。",
+                    "The original game executable has been moved. Restore it to this folder or run modsetup.exe again."));
         bool debug = Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location)
             .Equals("debug", StringComparison.OrdinalIgnoreCase);
         var launch = new ProcessStartInfo();
@@ -273,6 +298,7 @@ internal static class Program
             (args.Contains("--verify") ? " --verify" : "");
         launch.CreateNoWindow = true;
         launch.UseShellExecute = false;
+        launch.EnvironmentVariables["LLM_MOD_UI_LANGUAGE"] = Chinese ? "zh_CN" : "en";
         using (Process process = Process.Start(launch))
         {
             process.WaitForExit();
@@ -293,7 +319,8 @@ internal static class Program
             return null;
         string id = File.ReadAllText(active, Encoding.UTF8).Trim();
         if (!Regex.IsMatch(id, @"\A[a-z0-9-]{1,80}\z", RegexOptions.CultureInvariant))
-            throw new InvalidOperationException("安装记录损坏，请重新运行安装器。");
+            throw new InvalidOperationException(Text("安装记录损坏，请重新运行安装器。",
+                    "The installation record is damaged. Run the installer again."));
         string path = Path.Combine(Support, "releases", id);
         return Directory.Exists(path) ? path : null;
     }

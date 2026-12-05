@@ -1,8 +1,11 @@
 """Build role prompts from editable personas and native descriptions."""
 from pathlib import Path
+import re
 
-from .persona_store import (ACTOR_LABELS, DEFAULT_CONFIG, PRESET_OVERRIDES, effective_character,
-                            infer_trait_preset as _infer_preset_from_traits)
+from .i18n import has_cjk, normalize_locale, t
+from .persona_store import (ACTOR_LABELS, PRESET_OVERRIDES, PRESET_OVERRIDES_EN, default_config,
+                            effective_character, infer_preset)
+from .prompt_debug import game_label
 from .prompt_interpreter import log_slots
 
 
@@ -51,41 +54,72 @@ def _live_trait_directive(sheet, preset):
     return "本局实时生效的原作性格与状态机制：" + "；".join(notes)
 
 
-def role_blocks(event, record, persona_store=None):
+def character_context(sheet, locale="zh_CN"):
+    if normalize_locale(locale) != "en":
+        return dict(sheet)
+    status = {
+        "催眠中（言听计从，无法违抗）": "Hypnotized (obedient and unable to resist)",
+        "醉酒中（口风变松、容易随波逐流）": "Drunk (more talkative and easily swayed)",
+        "今日情绪动摇（容易随波逐流）": "Emotionally unsettled today (easily swayed)",
+        "当前衣着：只穿内衣": "Wearing underwear only",
+        "当前衣着：赤身裸体": "Nude",
+    }
+    context = {}
+    for key, value in sheet.items():
+        key_en = t(key, "en")
+        if isinstance(value, str):
+            if key_en == "Special Status" and has_cjk(value):
+                parts = re.split(r"[；;]\s*", value)
+                value = "; ".join(status.get(part, part) for part in parts if part in status or not has_cjk(part))
+            else:
+                value = game_label(value, "en")
+        if not (has_cjk(key_en) or has_cjk(value)):
+            context[key_en] = value
+    return context
+
+
+def role_blocks(event, record, persona_store=None, locale="zh_CN"):
+    locale = normalize_locale(locale)
+    english = locale == "en"
     ids = actors_for(event)
     if not ids:
         return {"system": "", "character": ""}
-    config = persona_store.load() if persona_store is not None else DEFAULT_CONFIG
+    config = persona_store.load() if persona_store is not None else default_config(locale)
     observed = record.get("character_context", {})
     heroine_states = record.get("state_after", {}).get("heroines", {})
     systems, characters = [], []
+    preset_key, archetype_key, personality_key = (t(key, locale) for key in ("当前性格预设", "性格类型", "性格"))
+    overrides = PRESET_OVERRIDES_EN if english else PRESET_OVERRIDES
+    separator = ": " if english else "："
     for entity in ids:
-        name = event.names.get(entity) or ACTOR_LABELS[entity]
+        name = event.names.get(entity) or t(ACTOR_LABELS[entity], locale)
         system = config["system_prompts"]["rival" if entity == "rival" else "heroine"]
         systems.append(system.replace("{char}", name))
-        sheet = dict(observed.get(entity, {}))
+        sheet = character_context(observed.get(entity, {}), locale)
         preset = ""
         if entity != "rival":
             raw_traits = heroine_states.get(entity, {}).get("traits")
-            observed_preset = sheet.pop("当前性格预设", "")
-            preset = _infer_preset_from_traits(raw_traits) if isinstance(raw_traits, dict) else observed_preset
-            if preset in PRESET_OVERRIDES or config["custom_overrides"].get(entity):
-                sheet.pop("性格类型", None)
+            observed_preset = sheet.pop(preset_key, "")
+            preset = infer_preset(raw_traits, locale) if isinstance(raw_traits, dict) else observed_preset
+            if preset in overrides or config["custom_overrides"].get(entity):
+                sheet.pop(archetype_key, None)
         persona = (persona_store.effective_character(entity, preset) if persona_store is not None
-                   else effective_character(config, entity, preset))
+                   else effective_character(config, entity, preset, locale))
         settings = [("角色定位", persona.get("archetype")), ("人物简介", persona.get("bio"))]
         if entity == "rival":
-            settings.append(("性格指引", persona.get("personality_presets", {}).get(sheet.get("性格"))))
+            settings.append(("性格指引", persona.get("personality_presets", {}).get(sheet.get(personality_key))))
         else:
-            directive = _live_trait_directive(sheet, preset)
+            directive = "" if english else _live_trait_directive(sheet, preset)
+            if english:
+                sheet[preset_key] = preset or t("默认", locale)
             if directive:
                 settings.append(("当前生效的原作机制性格指引", directive))
         settings.extend((("说话风格与称呼", persona.get("speech_style")),
                          ("关系阶段行为指引", persona.get("relationship_guide")),
                          ("自定义能力与附加规则", persona.get("capabilities"))))
-        lines = [f"请你扮演以下角色：{name}"]
-        lines.extend(f"{label}：{value.strip()}" for label, value in settings if isinstance(value, str) and value.strip())
-        lines.extend(f"{label}：{value}" for label, value in sheet.items()
+        lines = [f"Play the following character: {name}" if english else f"请你扮演以下角色：{name}"]
+        lines.extend(f"{t(label, locale)}{separator}{value.strip()}" for label, value in settings if isinstance(value, str) and value.strip())
+        lines.extend(f"{label}{separator}{value}" for label, value in sheet.items()
                      if (isinstance(value, str) and value.strip()) or type(value) in (int, float, bool))
         characters.append("\n".join(lines))
     return {"system": "\n\n".join(systems), "character": "\n\n".join(characters)}

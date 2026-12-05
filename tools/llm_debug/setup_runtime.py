@@ -24,7 +24,9 @@ OVERRIDE_CONFIG = '[autoload]\nLLMDebugEventObserver="*res://llm_debug/event_obs
 
 def prompt_data_files(source: Path) -> tuple[Path, ...]:
     data = source / "data"
+    optional = ("en.json", "en/traits.json", "en/rival.json", "zh_CN/traits.json", "zh_CN/rival.json")
     return (data / "expressions.json", data / "rooms.json", data / "i18n" / "zh_CN.json",
+            *(data / "i18n" / name for name in optional if (data / "i18n" / name).is_file()),
             *sorted((data / "characters").glob("*.json")))
 
 
@@ -52,7 +54,7 @@ def install_local_game(source: Path, release: Path) -> dict:
     missing = [path for path in [source / "project.binary", *data_files] if not path.is_file()]
     required_folders = [source / folder for folder in RUNTIME_FOLDERS]
     missing.extend(path for path in required_folders if not path.is_dir())
-    if len(data_files) == 3:
+    if not any(path.parent.name == "characters" for path in data_files):
         missing.append(source / "data" / "characters")
     if missing:
         raise FileNotFoundError("本地解包目录缺少 " + ", ".join(str(path.relative_to(source)) for path in missing))
@@ -79,7 +81,7 @@ def prepare_environment(engine: Path, *, rebuild: bool = True, event_hook: bool 
         (pack_path.parent / "override.cfg").write_text(OVERRIDE_CONFIG, encoding="utf-8")
     profile = LaunchProfile(engine=str(engine.resolve()), project=str(pack_path),
         bridge_dir=str(environment_root / "bridge"), environment=environment,
-        engine_args=["--max-fps", "60"], game_args=["--lang=zh_CN"])
+        engine_args=["--max-fps", "60"], game_args=[])
     profile.save(LOCAL / "game_debug.json")
     version = subprocess.run([str(engine), "--version"], capture_output=True, encoding="utf-8", timeout=15).stdout.strip()
     report = {"engine": str(engine), "version": version, "capabilities": inspect_engine(str(engine)),

@@ -13,14 +13,15 @@ from .background_activity import background_events
 from .character_memory import CharacterMemory, accept, format_journal, remove_reply, stage, stage_background
 from .custom_prompt import EMPTY as EMPTY_CUSTOM, CustomPrompt
 from .event_hook import EventHookReader, split_event
+from .i18n import normalize_locale, t
 from .json_protocol import parse_json
 from .model_prompt import build_model_prompt
-from .persona_store import (ACTOR_LABELS, ALL_ACTORS, DEFAULT_CONFIG, PERSONA_FIELDS, PersonaStore,
+from .persona_store import (ACTOR_LABELS, ALL_ACTORS, PERSONA_FIELDS, PersonaStore, default_config,
                             infer_trait_preset)
 from .prompt_debug import load_character_catalog
 from .prompt_interpreter import interpret_hook, interpret_response, sample_response
 from .prompt_scheduler import MODULE_ORDER, compact_json, hook_blocks
-from .role_context import role_blocks
+from .role_context import character_context, role_blocks
 
 
 SAVE_ROOT = Path(__file__).resolve().parent / ".local" / "mod_saves"
@@ -51,12 +52,12 @@ def _read(path):
     return parse_json(path.read_text(encoding="utf-8-sig"))
 
 
-def _update_strings(target, fields):
+def _update_strings(target, fields, locale="zh_CN"):
     if not isinstance(fields, dict):
-        raise ValueError("配置字段必须按名称提供")
+        raise ValueError(t("配置字段必须按名称提供", locale))
     for key in target.keys() & fields.keys():
         if not isinstance(fields[key], str):
-            raise ValueError(f"{key} 必须是文本")
+            raise ValueError(t("{key} 必须是文本", locale, key=key))
         target[key] = fields[key]
 
 
@@ -122,6 +123,10 @@ class LiveTurn:
     result: dict
 
 
+def _localized_call(method, locale, *args):
+    return method(*args, locale="en") if locale == "en" else method(*args)
+
+
 def _secondary_client(api_client):
     # A bare Mock creates arbitrary attributes on access.
     factory = getattr(api_client, "secondary_client", None) if "secondary_client" in dir(api_client) else None
@@ -131,20 +136,37 @@ def _secondary_client(api_client):
 class SavePromptScheduler:
     def __init__(self, root, save_id, *, catalog=None, locale="zh_CN", model=None, allow_mock=False):
         self.save_id = save_id
-        self.catalog = load_character_catalog(locale=locale) if catalog is None else catalog
+        self._catalog_override = catalog
+        self.locale = None
+        self._raw_traits = {}
         self.model = model
         self.allow_mock = allow_mock
         self.memory_epoch = 0
         self.directory = save_directory(root, save_id)
-        self.custom_prompt = CustomPrompt(self.directory / "custom_prompt.json")
-        self.persona_store = PersonaStore(self.directory / "debug_config.json")
         self.pending_background = []
         self._background_lock = Lock()
         self._token_lock = Lock()
         self._token_path = self.directory / "token_usage.json"
         self.token_stats = self._load_token_stats()
         self.active_presets: dict[str, str] = {}
+        self.set_locale(locale)
         self.start_session()
+
+    def set_locale(self, locale):
+        locale = normalize_locale(locale)
+        if locale == self.locale:
+            return
+        self.locale = locale
+        self.catalog = self._catalog(locale)
+        self.persona_store = PersonaStore(self.directory / "debug_config.json", locale)
+        custom_name = "custom_prompt.en.json" if locale == "en" else "custom_prompt.json"
+        self.custom_prompt = CustomPrompt(self.directory / custom_name)
+        if hasattr(self, "character_memory"):
+            self.character_memory.locale = locale
+        self._update_active_presets({"heroines": self._raw_traits})
+
+    def _catalog(self, locale):
+        return self._catalog_override if self._catalog_override is not None else load_character_catalog(locale=locale)
 
     def _load_token_stats(self) -> dict:
         defaults = {"last_action_tokens": None, "total_tokens": 0, "primary_tokens": 0,
@@ -204,7 +226,7 @@ class SavePromptScheduler:
         self.session_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
         self.blocks_dir = self.session_dir / "prompt"
         self.blocks_dir.mkdir()
-        self.character_memory = CharacterMemory(self.session_dir / "characters")
+        self.character_memory = CharacterMemory(self.session_dir / "characters", self.locale)
         for name in MODULE_ORDER:
             if name not in SESSION_BLOCKS:
                 _replace_text(self.blocks_dir / f"{name}.json", '""')
@@ -216,8 +238,8 @@ class SavePromptScheduler:
         self.sync_active_presets()
 
     def _update_active_presets(self, state):
-        heroines = state.get("heroines", {})
-        self.active_presets = {actor: infer_trait_preset(hero.get("traits")) for actor, hero in heroines.items()
+        self._raw_traits = state.get("heroines", {})
+        self.active_presets = {actor: infer_trait_preset(hero.get("traits"), self.locale) for actor, hero in self._raw_traits.items()
                                if actor in ALL_ACTORS and actor != "rival"}
 
     def sync_active_presets(self, hook=None):
@@ -225,14 +247,18 @@ class SavePromptScheduler:
         if hook is None:
             return
         try:
-            state = hook.state()["state"]
+            snapshot = hook.state()
+            state = snapshot["state"]
         except (OSError, ValueError, KeyError):
             return
         if isinstance(state, dict):
-            self._update_active_presets(state)
+            with self._background_lock:
+                if snapshot.get("language"):
+                    self.set_locale(snapshot["language"])
+                self._update_active_presets(state)
 
     def active_preset(self, actor) -> str:
-        return self.active_presets.get(actor) or "默认"
+        return self.active_presets.get(actor) or t("默认", self.locale)
 
     def effective_character(self, actor) -> dict:
         return self.persona_store.effective_character(actor, self.active_preset(actor))
@@ -314,14 +340,16 @@ class SavePromptScheduler:
                     continue
             elif not kind:
                 observed[record["event_id"]] = (0, False)
-                event = interpret_hook(split_event(record), self.catalog,
+                locale = normalize_locale(record.get("language"))
+                catalog = self._catalog(locale)
+                event = interpret_hook(split_event(record), catalog, locale=locale,
                                        replace_log=bool(record.get("player_input", "").strip()))
-                for staged, sources in stage_background(event, record, self.catalog):
+                for staged, sources in stage_background(event, record, catalog, locale):
                     list(accept(blocks["character_memory"], staged, sources))
-                generated = hook_blocks(event, record.get("player_input", ""))
+                generated = hook_blocks(event, record.get("player_input", ""), locale)
                 blocks.update({name: {**generated[name], "event_id": record["event_id"]} for name in HOOK_BLOCKS})
                 if not record.get("replace_requested"):
-                    original = stage(event, state=record.get("state_after"))
+                    original = stage(event, state=record.get("state_after"), locale=locale)
                     list(accept(blocks["character_memory"], original, _native_sources(original)))
         _seal_checkpoint(self._checkpoint_path(key), {"version": 1, "save_key": key, "blocks": blocks})
         return blocks
@@ -366,6 +394,8 @@ class SavePromptScheduler:
             self.character_memory.append(native, _native_sources(native, sources))
 
     def control(self, record):
+        if record.get("language"):
+            self.set_locale(record["language"])
         kind = record["record_type"]
         if kind == "checkpoint":
             self.checkpoint(record["key"])
@@ -387,30 +417,36 @@ class SavePromptScheduler:
     def summarize_days(self, api_client):
         api_client = _secondary_client(api_client)
         failures = []
+        locale = self.locale
         names = self._character_names()
         prompts = self.persona_store.load()["system_prompts"]
 
         def merge(_actor, name, day, existing, summary, instruction):
-            return api_client.merge_long_term(name, day, existing, summary, instruction)
+            return _localized_call(api_client.merge_long_term, locale, name, day, existing, summary, instruction)
+
+        def summarize(day, notes, instruction):
+            return _localized_call(api_client.summarize_day, locale, day, notes, instruction)
 
         for day, actors in sorted(self.summary_due().items()):
             self.summary_attempted.add(day)
             try:
-                self.character_memory.summarize_day(day, actors, names, api_client.summarize_day,
+                self.character_memory.summarize_day(day, actors, names, summarize,
                                                     prompts["daily_summary"], merge, prompts["long_term_merge"])
             except (OSError, ValueError) as exc:
-                if "选择模型" in str(exc):
+                if "选择模型" in str(exc) or "select a model" in str(exc).casefold():
                     self.summary_attempted.discard(day)
-                failures.append(f"第{day}天：{exc}")
+                failures.append(f"Day {day}: {exc}" if locale == "en" else f"第{day}天：{exc}")
         return "\n".join(failures)
 
-    def _character_names(self):
-        return {actor: self.catalog.get(actor, {}).get("profile", {}).get("name") or name
+    def _character_names(self, locale=None):
+        locale = locale or self.locale
+        catalog = self.catalog if locale == self.locale else self._catalog(locale)
+        return {actor: catalog.get(actor, {}).get("profile", {}).get("name") or t(name, locale)
                 for actor, name in ACTOR_LABELS.items()}
 
     def custom_values(self, actor):
         if actor != "global" and actor not in ALL_ACTORS:
-            raise ValueError("未知的自定义配置页面")
+            raise ValueError(t("未知的自定义配置页面", self.locale))
         values = {"actor": actor, **self.custom_prompt.sections().get(actor, EMPTY_CUSTOM)}
         if actor == "global":
             config = self.persona_store.load()
@@ -426,7 +462,7 @@ class SavePromptScheduler:
             day = self.day
             journal = self.character_memory.get(actor)
             values.update(self.character_memory.get_tiers(actor, name, day))
-            values["memory"] = format_journal({**journal, "long_term": ""}, name, day=day)
+            values["memory"] = format_journal({**journal, "long_term": ""}, name, day=day, locale=self.locale)
             scope = [self.session_dir.name, self.memory_epoch]
 
         def revision(*parts):
@@ -445,19 +481,19 @@ class SavePromptScheduler:
             config = deepcopy(before)
             prefix, suffix = (request.get(key, current[key]) for key in ("prefix", "suffix"))
             if not isinstance(prefix, str) or not isinstance(suffix, str):
-                raise ValueError("前后置词必须是文本")
+                raise ValueError(t("前后置词必须是文本", self.locale))
             if actor == "global":
                 for key in ("background_api_mode", "auto_retry_on_error"):
                     if key in request:
                         config[key] = request[key]
-                _update_strings(config["system_prompts"], request.get("system_prompts", {}))
+                _update_strings(config["system_prompts"], request.get("system_prompts", {}), self.locale)
             else:
                 # Start with the displayed persona when the first custom edit locks it.
                 persona = dict(self.effective_character(actor))
-                _update_strings(persona, {key: request[key] for key in PERSONA_FIELDS if key in request})
+                _update_strings(persona, {key: request[key] for key in PERSONA_FIELDS if key in request}, self.locale)
                 if actor == "rival":
                     persona["personality_presets"] = dict(persona["personality_presets"])
-                    _update_strings(persona["personality_presets"], request.get("personality_presets", {}))
+                    _update_strings(persona["personality_presets"], request.get("personality_presets", {}), self.locale)
                 if any(persona[key] != current[key] for key in persona.keys() & current.keys()):
                     config["characters"][actor] = persona
                     config["custom_overrides"][actor] = True
@@ -473,7 +509,7 @@ class SavePromptScheduler:
         legacy = request.get("memory", current["memory"])
         edit_legacy = legacy != current["memory"] and not ("summaries" in tiers or "today" in tiers)
         if not isinstance(legacy, str) or any(not isinstance(value, str) for value in tiers.values()):
-            raise ValueError("记忆字段必须是文本")
+            raise ValueError(t("记忆字段必须是文本", self.locale))
         revisions = request.get("memory_revisions")
         if isinstance(revisions, dict) and not edit_legacy:
             valid = all(revisions.get(key) == current["memory_revisions"][key] for key in tiers)
@@ -482,7 +518,7 @@ class SavePromptScheduler:
         else:
             valid = request.get("revision") == current["revision"]
         if not valid:
-            raise ValueError("当前记忆已更新，重新打开此页后再保存。")
+            raise ValueError(t("当前记忆已更新，重新打开此页后再保存。", self.locale))
         if edit_legacy:
             self.character_memory.edit(actor, self._character_names()[actor], self.day, legacy)
         if tiers:
@@ -495,7 +531,7 @@ class SavePromptScheduler:
             if actor == "global":
                 config = self.persona_store.load()
                 for key in ("background_api_mode", "auto_retry_on_error", "system_prompts"):
-                    config[key] = DEFAULT_CONFIG[key]
+                    config[key] = default_config(self.locale)[key]
                 self.persona_store.save(config)
             else:
                 self.persona_store.reset(section="character", actor=actor)
@@ -504,12 +540,12 @@ class SavePromptScheduler:
 
     def memory_tiers(self, actor) -> dict:
         if actor not in ALL_ACTORS:
-            raise ValueError("未知的记忆角色")
+            raise ValueError(t("未知的记忆角色", self.locale))
         return self.character_memory.get_tiers(actor, self._character_names()[actor], self.day)
 
     def save_memory_tiers(self, actor, long_term, summaries_text, today_text) -> None:
         if actor not in ALL_ACTORS:
-            raise ValueError("未知的记忆角色")
+            raise ValueError(t("未知的记忆角色", self.locale))
         self.character_memory.save_tiers(actor, self._character_names()[actor], self.day,
                                         long_term, summaries_text, today_text)
 
@@ -520,38 +556,40 @@ class SavePromptScheduler:
             self._begin_action()
         parts = split_event(record)
         with self._background_lock:
+            if record.get("language"):
+                self.set_locale(record["language"])
             self._update_active_presets(record["state_after"])
             presets = self.active_presets
             self.day = int(record["state_after"].get("day", self.day))
         self.closed_through = max(self.closed_through, self.completed_days(record))
-        event = interpret_hook(parts, self.catalog, replace_log=active)
+        event = interpret_hook(parts, self.catalog, replace_log=active, locale=self.locale)
         event_id = event.event["event_id"]
-        generated = hook_blocks(event, raw_input)
+        generated = hook_blocks(event, raw_input, self.locale)
         for name in HOOK_BLOCKS:
             data = {**generated[name], "event_id": event_id}
             _replace_text(self.blocks_dir / f"{name}.json", compact_json(data))
         _replace_text(self.blocks_dir / "input.json", compact_json(generated["input"]))
 
-        for staged, sources in stage_background(event, record, self.catalog):
+        for staged, sources in stage_background(event, record, self.catalog, self.locale):
             self.character_memory.append(staged, sources)
         mode = self.persona_store.load()["background_api_mode"]
         if mode != "template_only":
-            activities = background_events(record, event.names, self.catalog)
+            activities = background_events(record, event.names, self.catalog, self.locale)
             with self._background_lock:
                 self.pending_background.extend(
                     {**activity, "epoch": self.memory_epoch, "source": f"{event_id}:background-api:{index}",
                      "names": event.names, "character_context": record.get("character_context", {}),
-                     "active_presets": presets}
+                     "active_presets": presets, "locale": self.locale}
                     for index, activity in enumerate(activities) if mode == "all" or activity["important"]
                 )
-        profiles = role_blocks(event, record, self.persona_store)
+        profiles = role_blocks(event, record, self.persona_store, self.locale)
         for name, text in profiles.items():
             _replace_text(self.blocks_dir / f"{name}.json", compact_json(text))
         summary_error = self.summarize_days(api_client) if api_client is not None and not active else ""
         blocks = self._prompt_blocks(event, generated, profiles)
         for name in ("pre_input", "post_input"):
             _replace_text(self.blocks_dir / f"{name}.json", compact_json(blocks[name]))
-        payload = build_model_prompt(event, blocks)
+        payload = build_model_prompt(event, blocks, self.locale)
         return self._complete(record, parts, event, payload, raw_input.strip(), active, api_client,
                               summary_error=summary_error)
 
@@ -565,34 +603,40 @@ class SavePromptScheduler:
         failures = []
         batch_epoch = self.memory_epoch
         for activity in events:
+            locale = activity.get("locale", self.locale)
             try:
                 with self._background_lock:
                     epoch = activity.get("epoch", batch_epoch)
                     if epoch != self.memory_epoch:
                         continue
-                    config = self.persona_store.load()
+                    store = PersonaStore(self.directory / "debug_config.json", locale)
+                    config = store.load()
                     mode = config.get("background_api_mode", "important_only")
                     if mode == "template_only" or (mode == "important_only" and not activity.get("important")):
                         continue
-                    names = {**self._character_names(), **activity.get("names", {})}
+                    names = {**self._character_names(locale), **activity.get("names", {})}
                     snapshot = activity.get("character_context", {})
                     context = {}
                     for actor in activity["actors"]:
                         preset = activity.get("active_presets", self.active_presets).get(actor, "")
-                        persona = self.persona_store.effective_character(actor, preset)
-                        native = dict(snapshot.get(actor, {}))
+                        persona = store.effective_character(actor, preset)
+                        native = character_context(snapshot.get(actor, {}), locale)
                         if actor == "rival":
                             presets = persona.pop("personality_presets", {})
-                            persona["personality_guide"] = presets.get(native.get("性格"), "")
+                            persona["personality_guide"] = presets.get(native.get(t("性格", locale)), "")
                         elif preset:
-                            native.pop("性格类型", None)
+                            native.pop(t("性格类型", locale), None)
                         context[actor] = {"name": names[actor], "persona": persona, "state": native,
                                           "long_term": self.character_memory.get_long_term(actor)}
                 where = activity["time"] + activity["place"]
                 description = f'第{activity["day"]}天{where}，{activity["summary"]}'
-                replies = api_client.enrich_background(description, context, config["system_prompts"]["background"])
+                if locale == "en":
+                    setting = ", ".join(filter(None, (activity["time"], activity["place"])))
+                    description = f'Day {activity["day"]}' + (f", {setting}" if setting else "") + f': {activity["summary"]}'
+                replies = _localized_call(api_client.enrich_background, locale, description, context,
+                                          config["system_prompts"]["background"])
                 if not isinstance(replies, dict):
-                    raise ValueError("API 未返回按角色区分的后台记忆")
+                    raise ValueError(t("API 未返回按角色区分的后台记忆", locale))
                 source = activity.get("source") or "background-api:" + hashlib.sha256(
                     compact_json(activity).encode("utf-8")).hexdigest()
                 staged = {}
@@ -603,16 +647,21 @@ class SavePromptScheduler:
                         missing.append(actor)
                         continue
                     staged[actor] = {"day": activity["day"], "time": activity["time"], "place": activity["place"],
-                                     "user": names.get("pc") or "玩家", "event": "", "input": "",
+                                     "user": names.get("pc") or t("玩家", locale), "event": "", "input": "", "locale": locale,
                                      "background_enrichment_id": source,
                                      "replies": [{"source": source, "action": text.strip(), "dialogue": ""}]}
                 with self._background_lock:
                     if epoch != self.memory_epoch:
                         continue
                     self.character_memory.append(staged, (source,))
-                if missing:
+                if missing and locale == "en":
+                    failures.append(f"Day {activity['day']} ({activity['kind']}): Missing background memories for {', '.join(missing)}.")
+                elif missing:
                     failures.append(f"第{activity['day']}天 {activity['kind']}：缺少 {'、'.join(missing)} 的后台记忆")
             except Exception as exc:
+                if locale == "en":
+                    failures.append(f"Day {activity.get('day', '?')}: {exc or type(exc).__name__}")
+                    continue
                 failures.append(f"第{activity.get('day', '?')}天 {activity.get('kind', '后台互动')}：{exc or type(exc).__name__}")
         return "\n".join(failures)
 
@@ -621,13 +670,16 @@ class SavePromptScheduler:
                 **self.custom_prompt.around(event)}
 
     def regenerate(self, record, previous, request, *, enabled=True, api_client=None):
+        language = request.get("language") or record.get("language")
+        if language:
+            self.set_locale(language)
         self._begin_action()
         self.discard_reply(request["event_id"])
         parts = previous.parts if isinstance(previous, LiveTurn) else split_event(record)
-        event = interpret_hook(parts, self.catalog, replace_log=True)
+        event = interpret_hook(parts, self.catalog, replace_log=True, locale=self.locale)
         text = record["player_input"].strip()
-        blocks = self._prompt_blocks(event, hook_blocks(event, text), role_blocks(event, record, self.persona_store))
-        payload = build_model_prompt(event, blocks)
+        blocks = self._prompt_blocks(event, hook_blocks(event, text, self.locale), role_blocks(event, record, self.persona_store, self.locale))
+        payload = build_model_prompt(event, blocks, self.locale)
         return self._complete(record, parts, event, payload, text, enabled, api_client, attempt=request["attempt"])
 
     def discard_reply(self, event_id):
@@ -645,31 +697,31 @@ class SavePromptScheduler:
             try:
                 if api_client is not None:
                     try:
-                        raw = api_client.reply(event, payload, ())
+                        raw = _localized_call(api_client.reply, self.locale, event, payload, ())
                     except APIError:
                         if not self.persona_store.load()["auto_retry_on_error"]:
                             raise
-                        raw = api_client.reply(event, payload, ())
+                        raw = _localized_call(api_client.reply, self.locale, event, payload, ())
                 elif self.model is not None:
                     raw = self.model(payload)
                 elif self.allow_mock:
                     raw = compact_json(sample_response(event))
                 else:
-                    raise ValueError("请在「LLM API」设置中连接并选择模型")
-                result = interpret_response(event, raw)
-                response = parse_json(raw)
+                    raise ValueError(t("请在「LLM API」设置中连接并选择模型", self.locale))
+                result = interpret_response(event, raw, self.locale)
+                response = parse_json(raw, self.locale)
             except Exception as exc:
                 result["error"] = str(exc) or type(exc).__name__
             segments = result["log_output"]["segments"] if response and api_client is not None else []
         else:
             segments = []
-        native = stage(event, text, state=record.get("state_after"))
+        native = stage(event, text, state=record.get("state_after"), locale=self.locale)
         if record.get("replace_requested") or segments or (active and api_client is not None and "error" in result):
             for entry in native.values():
                 entry["fallback_event_id"] = event_id
             self.pending[event_id] = {"玩家说": text, "day": int(record["state_after"].get("day", self.day)),
                                      "attempt": attempt,
-                                     "角色记忆": stage(event, text, response, state=record.get("state_after")) if segments else {},
+                                     "角色记忆": stage(event, text, response, state=record.get("state_after"), locale=self.locale) if segments else {},
                                      "原作角色记忆": native,
                                      "角色回复": [{"角色": row["speaker_id"], "正文": row["text"],
                                                  "source": row["source_log_id"].split("#", 1)[0]}

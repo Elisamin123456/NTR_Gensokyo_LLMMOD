@@ -6,19 +6,22 @@ from threading import RLock
 
 from .api_client import write_json, write_text
 from .background_activity import background_events
+from .i18n import has_cjk, normalize_locale, t
 from .json_protocol import parse_json
 from .model_prompt import describe_event
-from .persona_store import ACTOR_LABELS
+from .persona_store import ACTOR_LABELS, DEFAULT_CONFIG_EN
+from .prompt_debug import game_label
 from .prompt_interpreter import log_slots
 from .role_context import DOCS, HERO_NAMES, actors_for
 
 
 EMPTY = {"long_term": "", "entries": [], "summaries": [], "edits": {}}
-DAY_HEADER = re.compile(r"^第(\d+)(?:~(\d+))?天[：:]?[ \t]*$", re.M)
+DAY_HEADER = re.compile(r"^(?:第(\d+)(?:~(\d+))?天[：:]?|Days? (\d+)(?:[–~-](\d+))?:)[ \t]*$", re.M)
 
 
 class CharacterMemory:
-    def __init__(self, directory):
+    def __init__(self, directory, locale="zh_CN"):
+        self.locale = normalize_locale(locale)
         self.directory = Path(directory)
         self.directory.mkdir()
         self._lock = RLock()
@@ -33,7 +36,7 @@ class CharacterMemory:
         with self._lock:
             data = {**EMPTY, **data}
             write_json(self.directory / f"{actor}.json", data)
-            write_text(self.directory / f"{actor}.md", format_journal(data, ACTOR_LABELS.get(actor, actor), archive=True))
+            write_text(self.directory / f"{actor}.md", format_journal(data, t(ACTOR_LABELS.get(actor, actor), self.locale), archive=True, locale=self.locale))
 
     def snapshot(self):
         with self._lock:
@@ -62,12 +65,12 @@ class CharacterMemory:
                 self.put(actor, journals[actor])
 
     def prompt(self, event):
-        day = describe_event(event, event.event, event.state)[3]
+        day = describe_event(event, event.event, event.state, self.locale)[3]
         return "\n\n".join(text for actor in actors_for(event)
                            if (text := self.current(actor, event.names.get(actor, actor), day)))
 
     def current(self, actor, name, day):
-        return format_journal(self.get(actor), name, day=day)
+        return format_journal(self.get(actor), name, day=day, locale=self.locale)
 
     def get_long_term(self, actor) -> str:
         return self.get(actor)["long_term"]
@@ -78,20 +81,20 @@ class CharacterMemory:
 
     def get_tiers(self, actor, name, day) -> dict:
         journal = self.get(actor)
-        return {"long_term": journal["long_term"], "summaries": "\n\n".join(_summary_sections(journal, before=day)),
-                "today": day_text(journal, name, day)}
+        return {"long_term": journal["long_term"], "summaries": "\n\n".join(_summary_sections(journal, before=day, locale=self.locale)),
+                "today": day_text(journal, name, day, self.locale)}
 
     def save_tiers(self, actor, name, day, long_term=None, summaries_text=None, today_text=None) -> None:
         parsed_summaries = None
         if summaries_text is not None:
             parsed_summaries = []
-            text = summaries_text.strip().removeprefix("【往日摘要】").strip()
+            text = summaries_text.strip().removeprefix("【往日摘要】").removeprefix("[Daily Summaries]").strip()
             header = DAY_HEADER.search(text)
             if undated := (text[:header.start()] if header else text).strip():
                 parsed_summaries.append({"start": 0, "end": 0, "text": undated})
             for start, end, body in _day_blocks(text):
                 if not 0 < start <= end < day:
-                    raise ValueError("记忆内包含不属于当前存档进度的日期")
+                    raise ValueError(t("记忆内包含不属于当前存档进度的日期", self.locale))
                 if body:
                     parsed_summaries.append({"start": start, "end": end, "text": body})
         with self._lock:
@@ -102,7 +105,7 @@ class CharacterMemory:
             if parsed_summaries is not None:
                 parsed_summaries.extend(row for row in journal["summaries"] if row["end"] >= day)
                 updated["summaries"] = parsed_summaries
-            if today_text is not None and today_text.strip() != day_text(journal, name, day):
+            if today_text is not None and today_text.strip() != day_text(journal, name, day, self.locale):
                 updated["edits"] = _day_edit(journal, day, today_text.strip())
             self.put(actor, updated)
 
@@ -120,15 +123,16 @@ class CharacterMemory:
         journals = {actor: self.get(actor) for actor in actors}
         notes = {}
         for actor, journal in journals.items():
-            text = day_text(journal, names.get(actor, actor), day)
+            text = day_text(journal, names.get(actor, actor), day, self.locale)
             if text and not any(row["start"] <= day <= row["end"] for row in journal["summaries"]):
-                notes[actor] = f"{names.get(actor, actor)}：\n{text}"
+                separator = ":" if self.locale == "en" else "："
+                notes[actor] = f"{names.get(actor, actor)}{separator}\n{text}"
         if not notes:
             return
-        summaries = summarize(day, notes, _summary_instruction() if instruction is None else instruction)
+        summaries = summarize(day, notes, _summary_instruction(self.locale) if instruction is None else instruction)
         if (not isinstance(summaries, dict) or set(summaries) != set(notes) or
                 any(not isinstance(text, str) or not text.strip() for text in summaries.values())):
-            raise ValueError("每日记忆总结缺少角色或内容")
+            raise ValueError(t("每日记忆总结缺少角色或内容", self.locale))
         for actor, text in summaries.items():
             text = text.strip()
             with self._lock:
@@ -156,7 +160,7 @@ class CharacterMemory:
     def edit(self, actor, name, day, text):
         with self._lock:
             journal = self.get(actor)
-            text = text.strip().removeprefix(f"{name}：").strip()
+            text = text.strip().removeprefix(f"{name}：").removeprefix(f"{name}:").strip()
             header = DAY_HEADER.search(text)
             summaries = []
             current = text[:header.start()].strip() if header else text
@@ -170,7 +174,7 @@ class CharacterMemory:
                 elif 0 < start <= end < day:
                     summaries.append({"start": start, "end": end, "text": body})
                 else:
-                    raise ValueError("记忆内包含不属于当前存档进度的日期")
+                    raise ValueError(t("记忆内包含不属于当前存档进度的日期", self.locale))
             self.put(actor, {**journal, "edits": _day_edit(journal, day, current), "summaries": summaries})
 
 
@@ -178,7 +182,8 @@ def _day_blocks(text):
     matches = list(DAY_HEADER.finditer(text))
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        yield int(match[1]), int(match[2] or match[1]), text[match.end():end].strip()
+        start = match[1] or match[3]
+        yield int(start), int(match[2] or match[4] or start), text[match.end():end].strip()
 
 
 def _day_edit(journal, day, text):
@@ -219,7 +224,7 @@ def remove_reply(journals, event_id, names):
                 if edit and positions.get(day, 0) < edit["count"]:
                     name = names.get(actor, actor)
                     paragraphs = edit["text"].split("\n\n")
-                    for original in (_event_line(entry, name), _legacy_event_line(entry, name)):
+                    for original in (_event_line(entry, name), _event_line(entry, name, "en"), _legacy_event_line(entry, name)):
                         if original in paragraphs:
                             paragraphs.remove(original)
                             edit["text"] = "\n\n".join(paragraphs)
@@ -264,8 +269,10 @@ def _present_actors(event, state):
     return tuple(present)
 
 
-def stage(event, player_input="", response=None, state=None):
-    user, _, action, day, time, place = describe_event(event, event.event, event.state)
+def stage(event, player_input="", response=None, state=None, locale="zh_CN"):
+    locale = normalize_locale(locale)
+    english = locale == "en"
+    user, _, action, day, time, place = describe_event(event, event.event, event.state, locale)
     if day is None:
         return {}
     by_actor = {}
@@ -277,7 +284,8 @@ def stage(event, player_input="", response=None, state=None):
                  row["text"] if row["kind"] == "dialogue" else "")
                 for message in event.messages for row in message.evidence
                 if row["kind"] == "dialogue" or "actor_id" in row]
-        moves = {"touch": "主动靠近" + user, "kiss": "主动亲吻了" + user}
+        moves = ({"touch": f"moved closer to {user}", "kiss": f"kissed {user}"} if english
+                 else {"touch": "主动靠近" + user, "kiss": "主动亲吻了" + user})
         rows.extend((who, f'{event.event["event_id"]}:known', moves[arg], "")
                     for kind, arg, who in event.event.get("cues", ()) if kind == "approach" and arg in moves)
         if event.event["kind"] not in ("command", "scene_act"):
@@ -290,6 +298,8 @@ def stage(event, player_input="", response=None, state=None):
         entry = by_actor.setdefault(actor, {"day": int(day), "time": time or "", "place": location or "",
                                            "user": user, "event": action if addressed else "",
                                            "input": player_input if addressed else "", "replies": []})
+        if english:
+            entry["locale"] = locale
         if response:
             entry["generated_event_id"] = event.event["event_id"]
         entry["replies"].append({"source": source, "action": movement, "dialogue": dialogue})
@@ -298,13 +308,13 @@ def stage(event, player_input="", response=None, state=None):
     present = _present_actors(event, state)
     if present and (rows or player_input or (event.event["kind"] == "command" and action)):
         target_id = event.event.get("target") or ""
-        target_name = event.names.get(target_id) or HERO_NAMES.get(target_id, "")
+        target_name = event.names.get(target_id) or t(HERO_NAMES.get(target_id, ""), locale)
         if target_id == "rival" and not target_name:
-            target_name = event.names.get("rival") or "对手"
+            target_name = event.names.get("rival") or t("对手", locale)
         observed_replies = [
             {
                 "source": source,
-                "speaker": event.names.get(actor) or HERO_NAMES.get(actor, "对手" if actor == "rival" else actor),
+                "speaker": event.names.get(actor) or t(HERO_NAMES.get(actor, "对手" if actor == "rival" else actor), locale),
                 "action": movement,
                 "dialogue": dialogue,
             }
@@ -318,7 +328,7 @@ def stage(event, player_input="", response=None, state=None):
                 other_lines = [
                     {
                         "source": source,
-                        "speaker": event.names.get(actor) or HERO_NAMES.get(actor, "对手" if actor == "rival" else actor),
+                        "speaker": event.names.get(actor) or t(HERO_NAMES.get(actor, "对手" if actor == "rival" else actor), locale),
                         "action": movement,
                         "dialogue": dialogue,
                     }
@@ -328,7 +338,13 @@ def stage(event, player_input="", response=None, state=None):
                 if other_lines:
                     by_actor[witness]["replies"].extend(other_lines)
                 continue
-            if not target_id or target_id == witness:
+            if english:
+                if not target_id or target_id == witness:
+                    witness_event = f"spent time with {user} and the others in the room"
+                else:
+                    detail = f" ({action})" if action else ""
+                    witness_event = f"witnessed {user} interact with {target_name}{detail}"
+            elif not target_id or target_id == witness:
                 witness_event = f"与{user_label}及在场众人一起进行了{action}" if action else f"与{user_label}在场共处"
             else:
                 witness_event = f"在场目睹{user_label}对{target_name}进行了{action}" if action else f"在场目睹{user_label}与{target_name}的互动"
@@ -342,23 +358,29 @@ def stage(event, player_input="", response=None, state=None):
                 "witness": True, "witness_event": witness_event,
                 "replies": replies,
             }
+            if english:
+                entry["locale"] = locale
             if response:
                 entry["generated_event_id"] = event.event["event_id"]
             by_actor[witness] = entry
     return by_actor
 
 
-def stage_background(event, record, catalog):
-    user = event.names.get("pc") or "玩家"
-    for index, activity in enumerate(background_events(record, event.names, catalog)):
+def stage_background(event, record, catalog, locale="zh_CN"):
+    user = event.names.get("pc") or t("玩家", locale)
+    for index, activity in enumerate(background_events(record, event.names, catalog, locale)):
         source = f'{event.event["event_id"]}:background:{index}'
         fields = {"day": activity["day"], "time": activity["time"], "place": activity["place"],
                   "user": user, "event": "", "input": ""}
+        if normalize_locale(locale) == "en":
+            fields["locale"] = "en"
         yield {actor: {**fields, "replies": [{"source": source, "action": action, "dialogue": ""}]}
                for actor, action in activity["per_actor"].items()}, (source,)
 
 
-def _summary_instruction():
+def _summary_instruction(locale="zh_CN"):
+    if normalize_locale(locale) == "en":
+        return DEFAULT_CONFIG_EN["system_prompts"]["daily_summary"]
     text = (DOCS / "prompt_memory.md").read_text(encoding="utf-8-sig")
     section = text.partition("## 每日摘要")[2]
     match = re.search(r'^"([^"\n]+)"\s*$', section, re.M)
@@ -367,7 +389,47 @@ def _summary_instruction():
     return match[1]
 
 
-def _event_line(entry, name):
+def _english_event_line(entry, name):
+    time = t(entry["time"], "en")
+    place = game_label(entry["place"], "en")
+    when = f"In the {time.lower()}" if time and not has_cjk(time) else ""
+    where = f"at {place}" if place and not has_cjk(place) else ""
+    setting = " ".join(filter(None, (when, where)))
+    lines = []
+    user = game_label(entry["user"], "en")
+    if has_cjk(user):
+        user = "the player"
+    if entry.get("background_enrichment_id"):
+        lines.append(f"{name}'s background memory: {_background_note(entry)}")
+    if witness := entry.get("witness_event"):
+        lines.append(f"you {witness.rstrip('.')}." if not has_cjk(witness) else "you witnessed the interaction.")
+    elif action := entry["event"]:
+        label = game_label(action, "en")
+        lines.append(f"{user} interacted with you" + (f" ({label})." if not has_cjk(label) else "."))
+    if entry["input"]:
+        lines.append(f'{user} entered: {entry["input"]}')
+    for reply in entry["replies"] if not entry.get("background_enrichment_id") else ():
+        speaker = game_label(reply.get("speaker") or name, "en")
+        if has_cjk(speaker):
+            speaker = "Someone in the room"
+        action, dialogue = reply["action"], reply["dialogue"]
+        if action and action != entry.get("witness_event"):
+            if action.startswith("You ") and not dialogue:
+                lines.append(action[0].lower() + action[1:])
+            elif not has_cjk(action) or entry.get("generated_event_id"):
+                lines.append(f"{speaker}'s action: {action}")
+        if dialogue and (not has_cjk(dialogue) or entry.get("generated_event_id")):
+            lines.append(f'{speaker} said, "{dialogue}"')
+    if not lines:
+        return ""
+    if not setting:
+        lines[0] = lines[0][0].upper() + lines[0][1:]
+    return (setting[0].upper() + setting[1:] + ", " if setting else "") + "\n".join(lines)
+
+
+def _event_line(entry, name, locale="zh_CN"):
+    if normalize_locale(locale) == "en":
+        return _english_event_line(entry, name)
     where = entry["time"] + entry["place"]
     prefix = f"在{where}，" if where else ""
     if entry.get("background_enrichment_id"):
@@ -408,48 +470,57 @@ def _legacy_event_line(entry, name):
     return line + "\n" + "\n".join(replies)
 
 
-def _edited_text(edit, entries, name):
-    known = {_legacy_event_line(entry, name): _event_line(entry, name) for entry in entries[:edit["count"]]}
+def _edited_text(edit, entries, name, locale="zh_CN"):
+    known = {}
+    for entry in entries[:edit["count"]]:
+        rendered = _event_line(entry, name, locale)
+        known[_legacy_event_line(entry, name)] = rendered
+        if locale == "en":
+            known[_event_line(entry, name)] = rendered
     return "\n\n".join(known.get(paragraph, paragraph) for paragraph in edit["text"].split("\n\n"))
 
 
-def day_text(journal, name, day):
+def day_text(journal, name, day, locale="zh_CN"):
     entries = [entry for entry in journal["entries"] if entry["day"] == day]
     edit = journal.get("edits", {}).get(str(day), {"text": "", "count": 0})
     return "\n\n".join(part for part in
-                       (_edited_text(edit, entries, name), *(_event_line(entry, name) for entry in entries[edit["count"]:])) if part)
+                       (_edited_text(edit, entries, name, locale), *(_event_line(entry, name, locale) for entry in entries[edit["count"]:])) if part)
 
 
-def _summary_sections(journal, *, before=None):
+def _summary_sections(journal, *, before=None, locale="zh_CN"):
     periods = [(row["start"], row["end"], row["text"]) for row in journal["summaries"]
                if row["text"] and (before is None or row["end"] < before)]
     sections = []
     for start, end, text in sorted(periods):
         if start == end:
-            sections.append(f"第{start}天：\n{text}" if start else text)
+            sections.append(t("第{day}天：", locale, day=start) + f"\n{text}" if start else text)
         else:
-            sections.append(f"第{start}~{end}天\n{text}")
+            sections.append(t("第{start}~{end}天", locale, start=start, end=end) + f"\n{text}")
     return sections
 
 
-def format_journal(journal, name, *, day=None, archive=False):
+def format_journal(journal, name, *, day=None, archive=False, locale="zh_CN"):
+    locale = normalize_locale(locale)
     sections = []
     long_term = journal.get("long_term", "")
     if long_term or archive:
-        sections.append(f"【长期记忆】\n{long_term}".rstrip())
+        sections.append((t("【长期记忆】", locale) + f"\n{long_term}").rstrip())
+    summaries = _summary_sections(journal, before=None if archive else day, locale=locale)
+    if archive or (locale == "en" and summaries):
+        sections.append(t("【往日摘要】", locale))
+    sections.extend(summaries)
     if archive:
-        sections.extend(["【往日摘要】", *_summary_sections(journal), "## 原始记录"])
+        sections.append(t("## 原始记录", locale))
         days = sorted({entry["day"] for entry in journal["entries"]} | {int(key) for key in journal.get("edits", {})})
-        sections.extend(f"第{value}天：\n" + "\n\n".join(_event_line(entry, name)
+        sections.extend(t("第{day}天：", locale, day=value) + "\n" + "\n\n".join(_event_line(entry, name, locale)
                         for entry in journal["entries"] if entry["day"] == value) for value in days)
-        sections.extend(f"第{value}天（手动编辑）：\n" + _edited_text(
-            edit, [entry for entry in journal["entries"] if entry["day"] == int(value)], name)
-                            for value, edit in journal.get("edits", {}).items())
-    else:
-        sections.extend(_summary_sections(journal, before=day))
-        if day is not None and (text := day_text(journal, name, day)):
-            sections.append(f"第{day}天：\n{text}")
-    return f"{name}：\n" + "\n\n".join(sections) if sections else ""
+        sections.extend(t("第{day}天（手动编辑）：", locale, day=value) + "\n" + _edited_text(
+            edit, [entry for entry in journal["entries"] if entry["day"] == int(value)], name, locale)
+                        for value, edit in journal.get("edits", {}).items())
+    elif day is not None and (text := day_text(journal, name, day, locale)):
+        sections.append(t("第{day}天：", locale, day=day) + "\n" + text)
+    separator = ":" if locale == "en" else "："
+    return f"{name}{separator}\n" + "\n\n".join(sections) if sections else ""
 
 
 def _preserve_long_term(existing, merged):

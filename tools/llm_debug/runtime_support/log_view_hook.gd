@@ -5,6 +5,20 @@ const WAIT_MSEC := 5000
 const API_WAIT_MSEC := 90000
 const EMPTY_TOKEN_TEXT := "本次行动：-- | 累计总消耗：0 tokens"
 
+const ENGLISH := {
+	"重新生成": "Regenerate",
+	"重新生成最近一次对话的回复": "Regenerate the latest reply",
+	"先点击指令，再输入对话": "Choose an action before entering dialogue",
+	"输入对话，按回车或点击 exe 发送": "Enter dialogue, then press Enter or click Send",
+	"LLM 回复失败：": "LLM reply failed: ",
+	"回复格式无效": "Invalid reply format",
+	"等待回复超时": "Timed out waiting for the reply",
+	"回复无法应用到当前日志": "The reply could not be applied to the current log",
+	"exe": "Send"
+}
+
+var _language := "zh_CN"
+var _error_message := ""
 var enabled := false
 var _call_api := false
 var entry: TextEdit
@@ -45,10 +59,31 @@ var _painted := false
 var _dirty := true
 var _expanded := false
 
-func _init(gs: Node, directory: String) -> void:
+func _init(gs: Node, directory: String, language: String = "zh_CN") -> void:
+	_language = language
 	_gs = gs
 	_directory = directory
 	_sync_source()
+
+func _tr(key: String) -> String:
+	return ENGLISH.get(key, key) if _language == "en" else key
+
+func set_language(language: String) -> void:
+	if _language == language:
+		return
+	_language = language
+	_refresh_labels()
+	_update_token_bar()
+
+func _refresh_labels() -> void:
+	if is_instance_valid(regenerate_button):
+		regenerate_button.text = _tr("重新生成")
+		regenerate_button.tooltip_text = _tr("重新生成最近一次对话的回复")
+	if is_instance_valid(send_button):
+		send_button.text = _tr("exe")
+	if is_instance_valid(entry):
+		entry.placeholder_text = _tr("输入对话，按回车或点击 exe 发送" if entry.editable else "先点击指令，再输入对话")
+	_show_reply_error(_error_message)
 
 func _update_token_bar() -> void:
 	if not is_instance_valid(_token_bar):
@@ -87,9 +122,15 @@ func _update_token_bar() -> void:
 	if not enabled:
 		return
 	var path := _directory.path_join("token_usage.json")
-	if not FileAccess.file_exists(path):
+	var usage = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else null
+	if _language == "en":
+		var tokens: Dictionary = usage if usage is Dictionary else {}
+		var amount = tokens.get("last_action_tokens")
+		var action := str(int(amount)) if amount is float or amount is int else "--"
+		_token_label.text = "Last action: %s tokens  |  Total: %d tokens (Primary: %d / Secondary: %d)" % [
+			action, int(tokens.get("total_tokens", 0)), int(tokens.get("primary_tokens", 0)), int(tokens.get("secondary_tokens", 0))]
 		return
-	var usage = JSON.parse_string(FileAccess.get_file_as_string(path))
+	_token_label.text = EMPTY_TOKEN_TEXT
 	if usage is Dictionary and (usage.get("total_tokens") is float or usage.get("total_tokens") is int):
 		var amount = usage.get("last_action_tokens")
 		var action := "%d tokens" % int(amount) if amount is float or amount is int else "--"
@@ -127,7 +168,7 @@ func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate
 	input_row.name = "LLMDialogueComposer"
 	entry = TextEdit.new()
 	entry.name = "LLMLogInput"
-	entry.placeholder_text = "先点击指令，再输入对话"
+	entry.placeholder_text = _tr("先点击指令，再输入对话")
 	entry.editable = false
 	entry.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	entry.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -147,6 +188,7 @@ func attach(overlay: Control, command_bar: Control, submit: Callable, regenerate
 	var parent := command_bar.get_parent()
 	parent.add_child(input_row)
 	parent.move_child(input_row, command_bar.get_index() + 1)
+	_refresh_labels()
 	_fit_input.call_deferred()
 	_painted = false
 	_dirty = true
@@ -211,7 +253,7 @@ func arm() -> void:
 	_sync_layout()
 	entry.editable = true
 	send_button.disabled = false
-	entry.placeholder_text = "输入对话，按回车或点击 exe 发送"
+	entry.placeholder_text = _tr("输入对话，按回车或点击 exe 发送")
 	entry.grab_focus()
 
 func disarm() -> void:
@@ -219,7 +261,7 @@ func disarm() -> void:
 		return
 	entry.clear()
 	entry.editable = false
-	entry.placeholder_text = "先点击指令，再输入对话"
+	entry.placeholder_text = _tr("先点击指令，再输入对话")
 	send_button.disabled = true
 	entry.release_focus()
 	_fit_input.call_deferred()
@@ -259,8 +301,9 @@ func _sync_source() -> void:
 		start_scene_action()
 
 func _show_reply_error(message: String) -> void:
+	_error_message = message
 	if is_instance_valid(_reply_error):
-		_reply_error.text = "" if message.is_empty() else "LLM 回复失败：" + message
+		_reply_error.text = "" if message.is_empty() else _tr("LLM 回复失败：") + _tr(message)
 		_reply_error.visible = not message.is_empty()
 
 func close_day(day: int) -> void:

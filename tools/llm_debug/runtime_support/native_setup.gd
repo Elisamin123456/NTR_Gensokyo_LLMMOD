@@ -32,6 +32,10 @@ static func copy_prompt_data(directory: String) -> bool:
 	if paths.size() == 3:
 		push_error("Original character data is missing")
 		return false
+	for optional in ["en.json", "en/traits.json", "en/rival.json", "zh_CN/traits.json", "zh_CN/rival.json"]:
+		var path: String = "i18n/" + optional
+		if FileAccess.file_exists("res://data/" + path):
+			paths.append(path)
 	for path in paths:
 		var source := FileAccess.open("res://data/" + path, FileAccess.READ)
 		var target := directory.path_join(path)

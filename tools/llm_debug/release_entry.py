@@ -2,11 +2,13 @@
 import argparse
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 from tempfile import mkdtemp
 import traceback
 
 from .game_debug import LaunchProfile, PROJECT_ROOT, start_test_game
+from .i18n import normalize_locale, t
 
 
 def profile_for(data_dir, mode):
@@ -29,7 +31,7 @@ def profile_for(data_dir, mode):
     return LaunchProfile(engine=str(engine), project=pack, bridge_dir=str(data_dir / "bridge"),
                          environment=env, engine_args=["--max-fps", "60"],
                          native_autoplay=native_debug,
-                         game_args=["--lang=zh_CN", "--debug-ui"] if native_debug else [])
+                         game_args=["--debug-ui"] if native_debug else [])
 
 
 def run_window(data_dir, mode, profile):
@@ -43,9 +45,10 @@ def run_window(data_dir, mode, profile):
         root.withdraw()
     app = Debugger(root, profile, "release", save_root=data_dir / "mod_saves",
                    api_path=data_dir / "api_settings.json", allow_mock=mode == "debug")
+    locale = normalize_locale(os.environ.get("LLM_MOD_UI_LANGUAGE"))
     app.toggle_game()
     if app.channel is None:
-        messagebox.showerror("日志 Mod", app.status.get(), parent=root)
+        messagebox.showerror(t("日志 Mod", locale), t(app.status.get(), locale), parent=root)
         app.close()
         return 1
 
@@ -55,7 +58,8 @@ def run_window(data_dir, mode, profile):
                 root.after(400, monitor_game)
             else:
                 if not app.ready:
-                    messagebox.showerror("日志 Mod", f"游戏启动失败。查看 {app.channel.directory / 'stdout.log'}",
+                    messagebox.showerror(t("日志 Mod", locale),
+                                         t("游戏启动失败。查看 {path}", locale, path=app.channel.directory / "stdout.log"),
                                          parent=root)
                 app.close()
 
@@ -109,6 +113,7 @@ def main():
             from tkinter import Tcl
             from .verify_game_log import verify
 
+            profile = replace(profile, game_args=[*profile.game_args, "--lang=zh_CN"])
             tcl_version = Tcl().eval("info patchlevel")
             root = data_dir / "verification"
             title = verify_title(profile, root) if args.mode == "play" else {}
@@ -122,7 +127,8 @@ def main():
         (data_dir / f"start-{args.mode}-error.log").write_text(traceback.format_exc(), encoding="utf-8")
         if not args.verify:
             from tkinter import messagebox
-            messagebox.showerror("日志 Mod", str(exc))
+            locale = normalize_locale(os.environ.get("LLM_MOD_UI_LANGUAGE"))
+            messagebox.showerror(t("日志 Mod", locale), t(str(exc), locale))
         return 1
 
 

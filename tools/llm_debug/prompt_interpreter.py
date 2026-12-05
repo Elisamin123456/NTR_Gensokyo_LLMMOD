@@ -2,10 +2,14 @@
 from dataclasses import dataclass, replace
 import re
 
+from .i18n import has_cjk, normalize_locale, t
+from .prompt_debug import game_label
 from .json_protocol import ProtocolError, parse_json
 
 
-QUOTED = re.compile(r"「(?P<body>[^「」\r\n]*)」")
+EN_DIALOGUE = re.compile(r'^\s*(?P<name>.+?)(?:\s*:\s*|\s+)"(?P<body>(?:[^"\\]|\\.)*)"(?P<action>.*)$')
+EN_NARRATION = re.compile(r"^(?:walks?|steps?|looks?|turns?|sits?|stands?|nods?|smiles?|sighs?|says?|asks?|returns?|leaves?|enters?|shakes?|pauses?)\b", re.I)
+QUOTED = re.compile(r'「(?P<ja>[^「」\r\n]*)」|"(?P<en>(?:[^"\\]|\\.)*)"')
 FORMAT_TAG = re.compile(r"\[/?[a-z_]+(?:=[^\]\r\n]*)?\]")
 HEADING = re.compile(r"―― .+ ――")
 SENTENCE_END = re.compile(r"(?<=[。！？])\s*")
@@ -28,7 +32,9 @@ class LogSlot:
     speaker_id: str
     name: str
 
-    def format(self, action, dialogue):
+    def format(self, action, dialogue, locale="zh_CN"):
+        if normalize_locale(locale) == "en":
+            return f'{self.name} "{dialogue}" {action}'.strip()
         speech = f"{self.name}「'{dialogue}'」"
         return speech + action if action else speech
 
@@ -53,6 +59,7 @@ class InterpretedEvent:
     entity_ids: tuple[str, ...]
     names: dict
     messages: tuple[LogMessage, ...]
+    locale: str = "zh_CN"
 
 
 def _one_line(value):
@@ -63,13 +70,24 @@ def _speaker_pattern(aliases):
     if not aliases:
         return None
     names = "|".join(re.escape(name) for name in sorted(aliases, key=len, reverse=True))
-    return re.compile(rf"(?:\[[a-z_]+(?:=[^\]\r\n]*)?\])*(?P<name>{names})(?:\[/[a-z_]+\])*\s*$")
+    return re.compile(rf"(?:\[[a-z_]+(?:=[^\]\r\n]*)?\])*(?P<name>{names})(?:\[/[a-z_]+\])*(?:\s*[:：])?\s*$")
 
 
-def _log_message(line, aliases, speaker_pattern, replace_log):
+def _log_message(line, aliases, speaker_pattern, replace_log, locale="zh_CN", names_by_id=None):
     source_id, original = line["source_log_id"], line["text"]
     edits, evidence = [], []
     names = sorted(aliases, key=len, reverse=True)
+    english = normalize_locale(locale) == "en"
+
+    def dialogue(name, ids, body):
+        actor = next(iter(ids)) if len(ids) == 1 else ""
+        entry = {"kind": "dialogue", "speaker_id": actor, "name": name,
+                 "text": _one_line(FORMAT_TAG.sub("", body))}
+        evidence.append(entry)
+        if replace_log and actor != "pc":
+            edits.append({**entry, "name": (names_by_id or {}).get(actor) or name
+                          if english and has_cjk(name) else name})
+
     for raw in original.split("\n"):
         def fixed(kind, text):
             clean = _one_line(FORMAT_TAG.sub("", text))
@@ -83,7 +101,8 @@ def _log_message(line, aliases, speaker_pattern, replace_log):
                         if not clause.startswith(name):
                             continue
                         action = clause[len(name):].lstrip()
-                        if len(aliases[name]) == 1 and (action.startswith(("は", "が")) or ACTION_START.match(action)):
+                        if len(aliases[name]) == 1 and (action.startswith(("は", "が")) or ACTION_START.match(action)
+                                                        or (english and EN_NARRATION.match(action))):
                             row["actor_id"] = next(iter(aliases[name]))
                             row["name"] = name
                             row["action"] = action.removeprefix("は").removeprefix("が").lstrip(" 、，")
@@ -108,16 +127,15 @@ def _log_message(line, aliases, speaker_pattern, replace_log):
                     previous = gap[speaker.start("name") - 1]
                     if previous.isascii() and (previous.isalnum() or previous == "_"):
                         speaker = None
+                if speaker and quoted["en"] is not None:
+                    before_name = FORMAT_TAG.sub("", gap[:speaker.start()]).strip()
+                    if before_name and before_name[-1] not in '.!?。！？"」':
+                        speaker = None
                 ids = aliases[speaker["name"]] if speaker else ()
-                body = quoted["body"]
+                body = quoted["ja"] if quoted["ja"] is not None else quoted["en"].replace(r'\"', '"')
                 if ids and not quote_depth and body.strip():
                     fixed("narration", gap[:speaker.start()])
-                    name = speaker["name"]
-                    entry = {"kind": "dialogue", "speaker_id": next(iter(ids)) if len(ids) == 1 else "", "name": name,
-                             "text": _one_line(FORMAT_TAG.sub("", body))}
-                    evidence.append(entry)
-                    if replace_log and entry["speaker_id"] != "pc":
-                        edits.append(entry)
+                    dialogue(speaker["name"], ids, body)
                 else:
                     preceding = fixed("narration", gap)
                     if preceding.get("actor_id") and not quote_depth and body.strip():
@@ -199,9 +217,10 @@ def _attitude_changes(stats, speakers):
     return changes
 
 
-def interpret_hook(parts, catalog=None, *, replace_log=False):
+def interpret_hook(parts, catalog=None, *, replace_log=False, locale="zh_CN"):
     """Use only captured evidence and a caller-supplied identity catalog."""
     event, stats = parts["event"], parts["stats"]
+    locale = normalize_locale(locale)
     header = event["event"]
     kind = header["kind"]
     params = event.get("action_parameters", {})
@@ -220,14 +239,23 @@ def interpret_hook(parts, catalog=None, *, replace_log=False):
         for name in names:
             if name:
                 aliases.setdefault(name, set()).add(entity)
-                if not names_by_id.get(entity):
-                    names_by_id[entity] = name
+                translated = game_label(name, locale) if locale == "en" else name
+                if locale == "en" and not has_cjk(translated):
+                    aliases.setdefault(translated, set()).add(entity)
+                if not names_by_id.get(entity) and (locale != "en" or not has_cjk(translated)):
+                    names_by_id[entity] = translated
     for entity, entry in catalog.items():
         for name in entry.get("aliases", ()):
             if name:
                 aliases.setdefault(name, set()).add(entity)
+    if locale == "en":
+        for entity, label in (("pc", "玩家"), ("rival", "对手"), ("reimu", "灵梦"), ("marisa", "魔理沙"),
+                              ("sanae", "早苗"), ("sakuya", "咲夜")):
+            name = t(label, locale)
+            names_by_id.setdefault(entity, name)
+            aliases.setdefault(name, set()).add(entity)
     speaker_pattern = _speaker_pattern(aliases)
-    messages = tuple(_log_message(line, aliases, speaker_pattern, replace_log)
+    messages = tuple(_log_message(line, aliases, speaker_pattern, replace_log, locale, names_by_id)
                      for line in event["log_segments"])
     if replace_log:
         messages = _event_log(messages, event["event_id"], target, names_by_id.get(target, ""))
@@ -253,8 +281,11 @@ def interpret_hook(parts, catalog=None, *, replace_log=False):
                          if type(reactions.get(key)) in (str, bool, int, float)}
     if visible_reactions:
         evidence["reactions"] = visible_reactions
-    locations = {entity: row["当前位置"] for entity, row in event.get("character_context", {}).items()
-                 if isinstance(row.get("当前位置"), str)}
+    location_key = t("当前位置", locale)
+    locations = {entity: value for entity, row in event.get("character_context", {}).items()
+                 if isinstance(raw := row.get(location_key, row.get("当前位置")), str)
+                 and (value := game_label(raw, locale) if locale == "en" else raw)
+                 and (locale != "en" or not has_cjk(value))}
     if locations:
         evidence["actor_locations"] = locations
     speakers = dict.fromkeys(slot.speaker_id for message in messages for slot in message.slots
@@ -263,7 +294,7 @@ def interpret_hook(parts, catalog=None, *, replace_log=False):
         evidence["attitude_changes"] = changes
     if messages:
         evidence["logs"] = [entry for message in messages for entry in message.evidence]
-    return InterpretedEvent(evidence, _state_block(event, stats, participants), participants, names_by_id, messages)
+    return InterpretedEvent(evidence, _state_block(event, stats, participants), participants, names_by_id, messages, locale)
 
 
 def log_slots(event):
@@ -271,28 +302,30 @@ def log_slots(event):
 
 
 def sample_response(event):
+    english = getattr(event, "locale", "zh_CN") == "en"
     return {"log_output": [
+        {"dialogue": "Sample dialogue", "action": "Sample action"} if english else
         {"dialogue": "对话内容", "action": "角色动作"} for _ in log_slots(event)
     ], "system_dispatch": {}}
 
 
-def interpret_response(event, raw_response):
-    response = parse_json(raw_response)
+def interpret_response(event, raw_response, locale="zh_CN"):
+    response = parse_json(raw_response, locale=locale)
     if (not isinstance(response, dict) or set(response) != {"log_output", "system_dispatch"}
             or not isinstance(response["system_dispatch"], dict)):
-        raise ProtocolError("回复须包含 log_output 数组和 system_dispatch 对象")
+        raise ProtocolError(t("回复须包含 log_output 数组和 system_dispatch 对象", locale))
     slots = log_slots(event)
     rows = response["log_output"]
     if not isinstance(rows, list) or len(rows) != len(slots):
-        raise ProtocolError("回复条数与本次事件的输出格式不匹配")
+        raise ProtocolError(t("回复条数与本次事件的输出格式不匹配", locale))
     segments = []
     for slot, row in zip(slots, rows):
         if (not isinstance(row, dict) or set(row) != {"dialogue", "action"} or
                 any(not isinstance(text, str) or FORMAT_TAG.search(text) for text in row.values()) or
                 not any(text.strip() for text in row.values())):
-            raise ProtocolError("回复字段或正文与输出格式不匹配")
+            raise ProtocolError(t("回复字段或正文与输出格式不匹配", locale))
         segments.append({"source_log_id": slot.source_log_id, "speaker_id": slot.speaker_id,
-                         "text": slot.format(**row)})
+                         "text": slot.format(**row, locale=locale)})
     replacements = {row["source_log_id"]: row["text"] for row in segments}
     rendered = [
         {"source_log_id": message.source_log_id, "text": message.render(replacements),

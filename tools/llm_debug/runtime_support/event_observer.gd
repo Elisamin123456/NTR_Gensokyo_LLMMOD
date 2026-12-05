@@ -28,6 +28,19 @@ var _scene_action: Dictionary = {}
 var _submitted_input := ""
 var _executing := false
 var _debug_hypno := false
+var _language := ""
+var _i18n: Script
+var _rival_labels := {}
+
+const CHARACTER_FIELDS_EN := {
+	"性格类型": "Archetype", "当前性格预设": "Active Preset", "当前特殊状态": "Special Status",
+	"社交": "Sociability", "贞操观念": "Chastity", "易动心程度": "Fickleness", "嫉妒心": "Jealousy",
+	"积极性": "Assertiveness", "敏感度": "Sensitivity", "情绪起伏": "Mood swings", "怕寂寞": "Gets lonely",
+	"性欲强度": "Libido", "修罗场反应": "Reaction to affairs", "当前时间": "Time", "当前位置": "Location",
+	"好感度": "Affection", "心情": "Mood", "性欲": "Lust", "开发度": "Sensitivity training", "寂寞": "Loneliness",
+	"周期": "Cycle", "真命": "Favorite", "目标": "Target", "所托之事": "Requests", "强度": "Strength", "性格": "Personality",
+}
+const PRESETS_EN := {"碧池": "Slut", "容易随波逐流": "Easily swayed", "专一": "Devoted", "": "Default"}
 
 func _ready() -> void:
 	print("LLM_EVENT_OBSERVER_READY")
@@ -50,15 +63,18 @@ func _ready() -> void:
 		if not setup.call("configure_save_mode", save_mode, save_dir_override):
 			get_tree().quit(1)
 			return
+	if ResourceLoader.exists("res://scripts/i18n.gd"):
+		_i18n = load("res://scripts/i18n.gd")
+	_language = _current_language()
 	_directory = bridge.path_join("events")
 	DirAccess.make_dir_recursive_absolute(_directory)
 	_session_id = "%d-%d" % [Time.get_unix_time_from_system(), OS.get_process_id()]
 	_gs = get_node("/root/GameState")
 	_debug_hypno = OS.get_environment("LLM_MOD_DEBUG_HYPNO") == "1"
 	_apply_debug_hypno()
-	_view = LogViewHook.new(_gs, _directory)
+	_view = LogViewHook.new(_gs, _directory, _language)
 	_saves = SaveHook.new(_gs, _hint_loaded_slot, _capture_native_save)
-	_api_settings = APISettingsHook.new(_directory, func(): return _describe_characters().get("rival", {}))
+	_api_settings = APISettingsHook.new(_directory, func(): return _describe_characters().get("rival", {}), _language)
 	_state_object = _gs.get("state")
 	process_priority = 100
 	RenderingServer.frame_pre_draw.connect(_paint_log)
@@ -77,14 +93,52 @@ func _ready() -> void:
 		var script: Script = load(fixture)
 		add_child(script.new())
 
+func _current_language() -> String:
+	for path in ["/root/I18n", "/root/Options"]:
+		var node := get_node_or_null(path)
+		if node == null:
+			continue
+		for property in ["language", "current_language", "locale", "lang"]:
+			var value = node.call(property) if node.has_method(property) else node.get(property)
+			if value is String and not value.strip_edges().is_empty():
+				return _normalize_language(value)
+	if _i18n != null and _i18n.has_method("language"):
+		var value = _i18n.call("language")
+		if value is String and not value.strip_edges().is_empty():
+			return _normalize_language(value)
+	if FileAccess.file_exists("user://options.json"):
+		var saved = JSON.parse_string(FileAccess.get_file_as_string("user://options.json"))
+		if saved is Dictionary:
+			return _normalize_language(str(saved.get("language", "")))
+	return "zh_CN"
+
+func _normalize_language(value: String) -> String:
+	return "en" if value.strip_edges().to_lower().replace("-", "_").get_slice("_", 0) == "en" else "zh_CN"
+
+func _sync_language() -> void:
+	var locale := _current_language()
+	if locale == _language:
+		return
+	_language = locale
+	_view.set_language(locale)
+	_api_settings.set_language(locale)
+	_write_json("latest_state.json", {"session_id": _session_id, "language": locale, "state": _snapshot()})
+	var ready_path := _directory.path_join("observer_ready.json")
+	if FileAccess.file_exists(ready_path):
+		var ready_record = JSON.parse_string(FileAccess.get_file_as_string(ready_path))
+		if ready_record is Dictionary and ready_record.get("session_id") == _session_id:
+			ready_record["language"] = locale
+			_write_json("observer_ready.json", ready_record)
+
 func _publish_ready(opening: Dictionary) -> void:
 	# The main scene applies language and options after the autoload enters.
+	_sync_language()
 	if _sequence == 0:
 		_previous = _snapshot()
 		opening = _previous
-		_write_json("latest_state.json", {"session_id": _session_id, "state": opening})
+		_write_json("latest_state.json", {"session_id": _session_id, "language": _language, "state": opening})
 	_write_json("observer_ready.json", {
-		"schema_version": 2, "session_id": _session_id,
+		"schema_version": 2, "session_id": _session_id, "language": _current_language(),
 		"mode": "observe_only", "log_view_hook": true, "capture_layer": "GameState_transaction_and_signals",
 		"signals": ["state_changed", "message_added", "cue", "game_over"],
 		"baseline": opening,
@@ -104,6 +158,7 @@ func _process(_delta: float) -> void:
 		return
 	if not _records.is_empty():
 		_flush()
+	_sync_language()
 	_api_settings.poll()
 	_append_control(_saves.poll(false))
 	_append_control(_view.tick(_before_reply))
@@ -333,7 +388,7 @@ func _queue_record(event: Dictionary, cues: Array, after: Dictionary) -> void:
 						segment["refused"] = true
 					logs.append(segment)
 	var record := {
-		"schema_version": 2, "session_id": _session_id, "event_id": event_id,
+		"schema_version": 2, "session_id": _session_id, "language": _current_language(), "event_id": event_id,
 		"action_id": event_id, "parent_event_id": null,
 		"sequence": _sequence, "captured_at_msec": Time.get_ticks_msec(),
 		"capture_layer": "GameState_transaction_and_signals",
@@ -367,7 +422,9 @@ func _describe_characters() -> Dictionary:
 	var traits: Script = load("res://scripts/traits.gd")
 	var clock: Script = load("res://scripts/clock.gd")
 	var rival: Script = load("res://scripts/rival.gd")
-	var rival_labels: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("res://data/i18n/zh_CN/rival.json"))
+	var locale := _current_language()
+	var english := locale == "en"
+	var rival_labels := _rival_terms(locale)
 	var time: String = clock.call("slot_label", state, state.get("slot"))
 	var result := {}
 	for id in state.call("heroine_ids"):
@@ -377,8 +434,10 @@ func _describe_characters() -> Dictionary:
 		var h_self: Dictionary = h_data.get("self", {}) if h_data is Dictionary else {}
 		var row := {"性格类型": definition.get("archetype", "")}
 		var preset_name := _infer_trait_preset(h_traits)
-		if not preset_name.is_empty():
-			row["当前性格预设"] = preset_name
+		if english or not preset_name.is_empty():
+			row["当前性格预设"] = PRESETS_EN[preset_name] if english else preset_name
+		if english:
+			row.erase("性格类型")
 		for pair in [["社交", "sociability"], ["贞操观念", "chastity"], ["易动心程度", "fickleness"],
 				["嫉妒心", "jealousy"], ["积极性", "initiative"], ["敏感度", "sensitivity"],
 				["情绪起伏", "mood_swing"], ["怕寂寞", "loneliness"], ["性欲强度", "libido"],
@@ -389,43 +448,66 @@ func _describe_characters() -> Dictionary:
 		for pair in [["好感度", "affection"], ["心情", "mood"], ["性欲", "lust"],
 				["开发度", "pleasure"], ["寂寞", "loneliness"]]:
 			var value: String = status.call("level_text", state, id, pair[1])
-			row[pair[0]] = value.get_slice("（", 1).trim_suffix("）")
+			if english:
+				var opening := value.rfind("(")
+				row[pair[0]] = value.substr(opening + 1).trim_suffix(")") if opening >= 0 else value
+			else:
+				row[pair[0]] = value.get_slice("（", 1).trim_suffix("）")
 		row["周期"] = status.call("cycle_text", state, id)
 		var live_flags: Array[String] = []
 		if h_self.get("hypno", false):
-			live_flags.append("催眠中（言听计从，无法违抗）")
+			live_flags.append("Hypnotized (obedient and unable to resist)" if english else "催眠中（言听计从，无法违抗）")
 		var suggestions = h_self.get("suggestions", [])
 		if suggestions is Array and not suggestions.is_empty():
-			live_flags.append("已植入暗示：" + "、".join(suggestions.map(func(s): return str(s))))
+			var prefix := "Implanted suggestions: " if english else "已植入暗示："
+			var separator := ", " if english else "、"
+			live_flags.append(prefix + separator.join(suggestions.map(func(s): return str(s))))
 		if int(h_self.get("drunk", 0)) > 0:
-			live_flags.append("醉酒中（口风变松、容易随波逐流）")
+			live_flags.append("Drunk (more talkative and easily swayed)" if english else "醉酒中（口风变松、容易随波逐流）")
 		var today := int(state.get("day"))
 		if int(h_self.get("pushed_day", 0)) == today or int(h_self.get("shaken_day", 0)) == today:
-			live_flags.append("今日情绪动摇（容易随波逐流）")
+			live_flags.append("Emotionally unsettled today (easily swayed)" if english else "今日情绪动摇（容易随波逐流）")
 		var clothing := str(h_self.get("clothing", "normal"))
 		if clothing == "underwear":
-			live_flags.append("当前衣着：只穿内衣")
+			live_flags.append("Wearing underwear only" if english else "当前衣着：只穿内衣")
 		elif clothing == "nude":
-			live_flags.append("当前衣着：赤身裸体")
+			live_flags.append("Nude" if english else "当前衣着：赤身裸体")
 		if not live_flags.is_empty():
-			row["当前特殊状态"] = "；".join(live_flags)
+			row["当前特殊状态"] = ("; " if english else "；").join(live_flags)
 		result[id] = row
 	var actor: Dictionary = state.get("rival")
 	var requests: Array[String] = []
 	for pair in [["steer", "接近"], ["hands_off", "远离"]]:
 		var task: Dictionary = actor.get(pair[0], {})
 		if task.get("days", 0) > 0 and not str(task.get("id", "")).is_empty():
-			requests.append(pair[1] + str(state.call("name_of", task.id)))
+			var request: String = ("Approach " if pair[0] == "steer" else "Stay away from ") if english else pair[1]
+			requests.append(request + str(state.call("name_of", task.id)))
 	var personality: String = rival.call("personality", state).get("label", "")
 	var power: String = rival.call("power_def", state).get("label", "")
-	result["rival"] = {"真命": _role_name(state, actor.get("favorite", "")),
-		"目标": _role_name(state, actor.get("target", "")), "所托之事": "、".join(requests) if not requests.is_empty() else "无",
+	result["rival"] = {"真命": _role_name(state, actor.get("favorite", ""), english),
+		"目标": _role_name(state, actor.get("target", ""), english), "所托之事": (", " if english else "、").join(requests) if not requests.is_empty() else ("None" if english else "无"),
 		"性欲": str(state.call("status_level", "lust", actor.get("lust", 0))),
 		"强度": rival_labels.get(power, power), "性格": rival_labels.get(personality, personality)}
+	if english:
+		for id in result:
+			var row: Dictionary = result[id]
+			var translated := {}
+			for key in row:
+				translated[CHARACTER_FIELDS_EN.get(key, key)] = row[key]
+			result[id] = translated
 	return result
 
-func _role_name(state: Object, id: String) -> String:
-	return state.call("name_of", id) if not id.is_empty() else "无"
+func _rival_terms(locale: String) -> Dictionary:
+	if not _rival_labels.has(locale):
+		var path := "res://data/i18n/%s/rival.json" % locale
+		var loaded = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else null
+		if not loaded is Dictionary and locale == "en":
+			loaded = _rival_terms("zh_CN")
+		_rival_labels[locale] = loaded if loaded is Dictionary else {}
+	return _rival_labels[locale]
+
+func _role_name(state: Object, id: String, english: bool) -> String:
+	return state.call("name_of", id) if not id.is_empty() else ("None" if english else "无")
 
 func _apply_debug_hypno() -> void:
 	if not _debug_hypno or _gs == null:
@@ -494,6 +576,8 @@ func _append_control(records: Array) -> void:
 	var file := FileAccess.open(path, mode)
 	file.seek_end()
 	for record in records:
+		if not record.has("language"):
+			record["language"] = _current_language()
 		file.store_line(JSON.stringify(record))
 	file.close()
 
@@ -514,10 +598,10 @@ func _flush(save_slot: String = "") -> void:
 	var latest: Dictionary = _records[-1]
 	if latest.has("event_id"):
 		_write_json("latest_event.json", latest)
-		_write_json("latest_state.json", {"session_id": _session_id, "event_id": latest.event_id, "state": latest.state_after})
+		_write_json("latest_state.json", {"session_id": _session_id, "event_id": latest.event_id, "language": latest.language, "state": latest.state_after})
 	else:
 		_write_json("latest_event.json", {})
-		_write_json("latest_state.json", {"session_id": _session_id, "state": latest.state})
+		_write_json("latest_state.json", {"session_id": _session_id, "language": _current_language(), "state": latest.state})
 	_append_control(_records)
 	_records = []
 	_append_control(_saves.poll(true, save_slot))

@@ -1,9 +1,12 @@
 __pycache__/
 .local/
 .llm_mod/
+.vscode/
+/bug_reports/
 *.pyc
 *.exe
 *.zip
+*.pck
 /.godot/
 /art/
 /audio/
